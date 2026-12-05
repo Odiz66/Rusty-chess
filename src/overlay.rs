@@ -1,5 +1,5 @@
 use crate::calibration::{Homography, square_cell};
-use crate::config::{Config, LabelPosition, OverlayConfig, Side};
+use crate::config::{Config, LabelPosition, OverlayConfig, Side, board_rect_of};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, anyhow};
 use shakmaty::Square;
@@ -50,6 +50,7 @@ impl Scene {
 
 pub enum OverlayMsg {
     Scene(Scene),
+    Board([[f64; 2]; 4]),
     Quit,
 }
 
@@ -231,6 +232,13 @@ impl Renderer {
             config: config.overlay.clone(),
             font,
         })
+    }
+
+    pub fn set_corners(&mut self, corners: [[f64; 2]; 4]) -> Result<()> {
+        self.homography = Homography::unit_square_to(&corners)
+            .ok_or_else(|| anyhow!("the new board corners do not form a valid board shape"))?;
+        self.corners = corners;
+        Ok(())
     }
 
     fn text_width(&self, text: &str, px: f32) -> f32 {
@@ -422,20 +430,107 @@ struct OverlayApp {
     registry_state: RegistryState,
     output_state: OutputState,
     compositor: CompositorState,
+    layer_shell: LayerShell,
+    qh: QueueHandle<OverlayApp>,
     shm: Shm,
     layer: Option<LayerSurface>,
     pool: SlotPool,
     renderer: Renderer,
     scene: Scene,
+    pad: i32,
     rect: SurfaceRect,
     size: (u32, u32),
     scale: i32,
     configured: bool,
     exit: bool,
-    _input_region: Option<Region>,
+    input_region: Region,
 }
 
 impl OverlayApp {
+    fn is_current(&self, layer: &LayerSurface) -> bool {
+        self.layer
+            .as_ref()
+            .is_some_and(|l| l.wl_surface() == layer.wl_surface())
+    }
+
+    fn place(&mut self, corners: &[[f64; 2]; 4]) {
+        let board = board_rect_of(corners);
+        let pad = self.pad;
+        let wanted = SurfaceRect {
+            x: board.x - pad,
+            y: board.y - pad,
+            w: board.w + 2 * pad as u32,
+            h: board.h + 2 * pad as u32,
+        };
+        let center = [
+            board.x as f64 + board.w as f64 / 2.0,
+            board.y as f64 + board.h as f64 / 2.0,
+        ];
+        let outputs: Vec<_> = self
+            .output_state
+            .outputs()
+            .filter_map(|o| self.output_state.info(&o).map(|info| (o, info)))
+            .collect();
+        let chosen = outputs
+            .iter()
+            .find(
+                |(_, info)| match (info.logical_position, info.logical_size) {
+                    (Some((x, y)), Some((w, h))) => {
+                        center[0] >= x as f64
+                            && center[0] < (x + w) as f64
+                            && center[1] >= y as f64
+                            && center[1] < (y + h) as f64
+                    }
+                    _ => false,
+                },
+            )
+            .or(outputs.first());
+        let (output, origin, size) = match chosen {
+            Some((output, info)) => (
+                Some(output.clone()),
+                info.logical_position.unwrap_or((0, 0)),
+                info.logical_size,
+            ),
+            None => (None, (0, 0), None),
+        };
+        if let Some((_, info)) = chosen {
+            self.scale = info.scale_factor.max(1);
+        }
+        let mut rect = wanted;
+        rect.x = rect.x.max(origin.0);
+        rect.y = rect.y.max(origin.1);
+        if let Some((w, h)) = size {
+            let right = (wanted.x + wanted.w as i32).min(origin.0 + w);
+            let bottom = (wanted.y + wanted.h as i32).min(origin.1 + h);
+            rect.w = (right - rect.x).max(1) as u32;
+            rect.h = (bottom - rect.y).max(1) as u32;
+        } else {
+            rect.w = (wanted.x + wanted.w as i32 - rect.x).max(1) as u32;
+            rect.h = (wanted.y + wanted.h as i32 - rect.y).max(1) as u32;
+        }
+        self.rect = rect;
+        self.layer = None;
+        self.configured = false;
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("chess-helper"),
+            output.as_ref(),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_margin(rect.y - origin.1, 0, 0, rect.x - origin.0);
+        layer.set_size(rect.w, rect.h);
+        layer.set_exclusive_zone(-1);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer
+            .wl_surface()
+            .set_input_region(Some(self.input_region.wl_region()));
+        layer.commit();
+        self.layer = Some(layer);
+    }
+
     fn draw(&mut self) {
         let Some(layer) = &self.layer else { return };
         if !self.configured {
@@ -542,18 +637,23 @@ impl OutputHandler for OverlayApp {
 }
 
 impl LayerShellHandler for OverlayApp {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.exit = true;
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.is_current(layer) {
+            self.exit = true;
+        }
     }
 
     fn configure(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &LayerSurface,
+        layer: &LayerSurface,
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if !self.is_current(layer) {
+            return;
+        }
         let (w, h) = configure.new_size;
         self.size = (
             if w == 0 { self.rect.w } else { w },
@@ -595,28 +695,30 @@ pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
     })?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm is not available")?;
     let pool = SlotPool::new(256 * 256 * 4, &shm).context("creating the overlay buffer pool")?;
-    let board = config.board_rect();
-    let pad = (config.overlay.font_size * 7.0).max(80.0) as i32;
+    let input_region = Region::new(&compositor).context("creating the input region")?;
     let mut app = OverlayApp {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
         compositor,
+        layer_shell,
+        qh: qh.clone(),
         shm,
         layer: None,
         pool,
         renderer: Renderer::new(config)?,
         scene: Scene::empty(config.side),
+        pad: (config.overlay.font_size * 7.0).max(80.0) as i32,
         rect: SurfaceRect {
-            x: board.x - pad,
-            y: board.y - pad,
-            w: board.w + 2 * pad as u32,
-            h: board.h + 2 * pad as u32,
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
         },
         size: (1, 1),
         scale: 1,
         configured: false,
         exit: false,
-        _input_region: None,
+        input_region,
     };
     event_queue
         .roundtrip(&mut app)
@@ -624,73 +726,7 @@ pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
     event_queue
         .roundtrip(&mut app)
         .context("talking to the compositor")?;
-    let center = [
-        board.x as f64 + board.w as f64 / 2.0,
-        board.y as f64 + board.h as f64 / 2.0,
-    ];
-    let outputs: Vec<_> = app
-        .output_state
-        .outputs()
-        .filter_map(|o| app.output_state.info(&o).map(|info| (o, info)))
-        .collect();
-    let chosen = outputs
-        .iter()
-        .find(
-            |(_, info)| match (info.logical_position, info.logical_size) {
-                (Some((x, y)), Some((w, h))) => {
-                    center[0] >= x as f64
-                        && center[0] < (x + w) as f64
-                        && center[1] >= y as f64
-                        && center[1] < (y + h) as f64
-                }
-                _ => false,
-            },
-        )
-        .or(outputs.first());
-    let (output, origin, size) = match chosen {
-        Some((output, info)) => (
-            Some(output.clone()),
-            info.logical_position.unwrap_or((0, 0)),
-            info.logical_size,
-        ),
-        None => (None, (0, 0), None),
-    };
-    if let Some((_, info)) = chosen {
-        app.scale = info.scale_factor.max(1);
-    }
-    let mut rect = app.rect;
-    rect.x = rect.x.max(origin.0);
-    rect.y = rect.y.max(origin.1);
-    if let Some((w, h)) = size {
-        let right = (app.rect.x + app.rect.w as i32).min(origin.0 + w);
-        let bottom = (app.rect.y + app.rect.h as i32).min(origin.1 + h);
-        rect.w = (right - rect.x).max(1) as u32;
-        rect.h = (bottom - rect.y).max(1) as u32;
-    } else {
-        rect.w = (app.rect.x + app.rect.w as i32 - rect.x).max(1) as u32;
-        rect.h = (app.rect.y + app.rect.h as i32 - rect.y).max(1) as u32;
-    }
-    app.rect = rect;
-    let surface = app.compositor.create_surface(&qh);
-    let layer = layer_shell.create_layer_surface(
-        &qh,
-        surface,
-        Layer::Overlay,
-        Some("chess-helper"),
-        output.as_ref(),
-    );
-    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
-    layer.set_margin(rect.y - origin.1, 0, 0, rect.x - origin.0);
-    layer.set_size(rect.w, rect.h);
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    let region = Region::new(&app.compositor).context("creating the input region")?;
-    layer
-        .wl_surface()
-        .set_input_region(Some(region.wl_region()));
-    layer.commit();
-    app.layer = Some(layer);
-    app._input_region = Some(region);
+    app.place(&config.corners);
 
     let mut event_loop: EventLoop<OverlayApp> =
         EventLoop::try_new().context("creating the overlay event loop")?;
@@ -704,6 +740,12 @@ pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
                 if app.scene != scene {
                     app.scene = scene;
                     app.draw();
+                }
+            }
+            ChannelEvent::Msg(OverlayMsg::Board(corners)) => {
+                match app.renderer.set_corners(corners) {
+                    Ok(()) => app.place(&corners),
+                    Err(e) => eprintln!("warning: {e:#}"),
                 }
             }
             ChannelEvent::Msg(OverlayMsg::Quit) | ChannelEvent::Closed => app.exit = true,
