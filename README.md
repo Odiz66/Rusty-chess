@@ -1,2 +1,107 @@
 # Rusty-chess
-Shows the best chess moves as arrows on top of any chess board on your screen. Written in Rust for Linux, powered by Stockfish 19 and made with Claude Code. Still in beta, so there are some bugs.
+
+Shows the best chess move with corner brackets on top of any chess board on your screen
+(RoChess in Roblox, chess.com, lichess and others). Written in Rust for Linux, powered by
+Stockfish 19 and made with Claude Code. Still in beta, so there are some bugs.
+Only use it against bots or friends who know.
+
+## 1. Install
+
+Copy this into a terminal and press Enter. Type your password and answer the
+questions when asked:
+
+```fish
+sudo pacman -S --needed git rustup slurp grim
+rustup default stable
+yay -S stockfish
+git clone https://github.com/Odiz66/Rusty-chess
+cd Rusty-chess
+cargo install --path .
+fish_add_path ~/.cargo/bin
+```
+
+## 2. Set up (once)
+
+1. Open your chess game so the board shows the starting position
+   (in RoChess, stay in the lobby).
+2. Run:
+
+   ```fish
+   chess-helper calibrate
+   ```
+
+3. Switch to the game within 5 seconds and wait until it says `Saved 64 templates`.
+
+Do this again if the game window moves or changes size, or when you switch
+to another game, site or board style.
+
+## 3. Play
+
+1. Run:
+
+   ```fish
+   chess-helper run
+   ```
+
+2. Start a game. On your turn, corner brackets mark the best move (the square to
+   move from and the square to move to), and the number shows who is winning.
+
+## 4. Hotkeys
+
+Add this to the end of `~/.config/hypr/hyprland.lua`:
+
+```lua
+local chess = "~/.cargo/bin/chess-helper"
+hl.bind("SUPER + 6", hl.dsp.exec_cmd(chess .. " run"))
+hl.bind("SUPER + 7", hl.dsp.exec_cmd(chess .. " toggle"))
+hl.bind("SUPER + 8", hl.dsp.exec_cmd(chess .. " resync"))
+hl.bind("SUPER + 9", hl.dsp.exec_cmd(chess .. " flip"))
+hl.bind("SUPER + 0", hl.dsp.exec_cmd(chess .. " quit"))
+```
+
+In the same file change `for i = 1, 10` to `for i = 1, 5`, because SUPER + 6 to 0
+were workspace keys. Then run `hyprctl reload`.
+
+| Keys | Does |
+|---|---|
+| SUPER + 6 | start |
+| SUPER + 7 | show or hide the hints |
+| SUPER + 8 | read the board again |
+| SUPER + 9 | switch white and black |
+| SUPER + 0 | stop |
+
+## If something goes wrong
+
+| Problem | Fix |
+|---|---|
+| `Unknown command: chess-helper` | run `fish_add_path ~/.cargo/bin` |
+| Hotkeys do nothing | check the lines in `hyprland.lua`, then `hyprctl reload` |
+| Red frame and `LOST SYNC` | something covers the board; clear it and it recovers by itself, or press SUPER + 8 |
+| Hints on the wrong squares | run `chess-helper calibrate` again |
+| `could not find the chess board` | run `chess-helper calibrate --manual` and click the 4 corners |
+| Tilted 3D board | use `chess-helper calibrate --manual`; it may read less reliably |
+
+## Update
+
+```fish
+cargo install --git https://github.com/Odiz66/Rusty-chess --force
+```
+
+## What each file does
+
+All the code is in `src/`:
+
+| File | What it does |
+|---|---|
+| `main.rs` | reads the command you typed and runs it |
+| `commands.rs` | the commands: calibrate, detect, run (the loop that watches the board) and the hotkey commands |
+| `config.rs` | all settings and the config file |
+| `capture.rs` | takes screenshots of the board |
+| `calibration.rs` | finds the board's corners on screen |
+| `detection.rs` | straightens the board and recognises the pieces |
+| `tracking.rs` | follows the game move by move, using only legal moves |
+| `engine.rs` | talks to Stockfish |
+| `overlay.rs` | draws the brackets and the score on screen |
+| `ipc.rs` | lets the hotkey commands talk to the running program |
+
+Tests are at the bottom of the file they test.

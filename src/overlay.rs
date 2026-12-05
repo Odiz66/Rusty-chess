@@ -1,0 +1,770 @@
+use crate::calibration::{Homography, square_cell};
+use crate::config::{Config, LabelPosition, OverlayConfig, Side};
+use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
+use anyhow::{Context, Result, anyhow};
+use shakmaty::Square;
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::EventLoop;
+use smithay_client_toolkit::reexports::calloop::channel::{Channel, Event as ChannelEvent};
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use tiny_skia::{
+    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
+};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::{Connection, QueueHandle};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scene {
+    pub visible: bool,
+    pub side: Side,
+    pub best: Option<(Square, Square)>,
+    pub label: Option<String>,
+    pub lost_sync: bool,
+}
+
+impl Scene {
+    pub fn empty(side: Side) -> Scene {
+        Scene {
+            visible: true,
+            side,
+            best: None,
+            label: None,
+            lost_sync: false,
+        }
+    }
+}
+
+pub enum OverlayMsg {
+    Scene(Scene),
+    Quit,
+}
+
+const SQUARE: f64 = 1.0 / 8.0;
+
+fn mul(a: [f64; 2], k: f64) -> [f64; 2] {
+    [a[0] * k, a[1] * k]
+}
+
+const BRACKET_INSET: f64 = 0.08;
+
+const BRACKET_ARM: f64 = 0.28;
+
+const BRACKET_WIDTH: f64 = 0.065;
+
+const BRACKET_COLOR: [u8; 4] = [55, 57, 66, 235];
+
+const BADGE_INSET: f64 = 0.045;
+
+const BADGE_TEXT: f64 = 0.18;
+
+fn square_corner(sq: Square, side: Side) -> [f64; 2] {
+    let (col, row) = square_cell(sq, side);
+    [col as f64 * SQUARE, row as f64 * SQUARE]
+}
+
+pub fn bracket_lines(sq: Square, side: Side, skip_top_right: bool) -> Vec<[[f64; 2]; 3]> {
+    let [x0, y0] = square_corner(sq, side);
+    let i = BRACKET_INSET * SQUARE;
+    let a = BRACKET_ARM * SQUARE;
+    let (l, t, r, b) = (x0 + i, y0 + i, x0 + SQUARE - i, y0 + SQUARE - i);
+    let mut lines = vec![
+        [[l, t + a], [l, t], [l + a, t]],
+        [[r, b - a], [r, b], [r - a, b]],
+        [[l + a, b], [l, b], [l, b - a]],
+    ];
+    if !skip_top_right {
+        lines.push([[r - a, t], [r, t], [r, t + a]]);
+    }
+    lines
+}
+
+fn badge_anchor(sq: Square, side: Side) -> [f64; 2] {
+    let [x0, y0] = square_corner(sq, side);
+    [
+        x0 + SQUARE - BADGE_INSET * SQUARE,
+        y0 + BADGE_INSET * SQUARE,
+    ]
+}
+
+fn lines_path(lines: &[[[f64; 2]; 3]], map: impl Fn([f64; 2]) -> [f64; 2]) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    for line in lines {
+        let [a, b, c] = line.map(&map);
+        pb.move_to(a[0] as f32, a[1] as f32);
+        pb.line_to(b[0] as f32, b[1] as f32);
+        pb.line_to(c[0] as f32, c[1] as f32);
+    }
+    pb.finish()
+}
+
+fn square_size(sq: Square, side: Side, map: impl Fn([f64; 2]) -> [f64; 2]) -> f64 {
+    let [x0, y0] = square_corner(sq, side);
+    let corners = [
+        [x0, y0],
+        [x0 + SQUARE, y0],
+        [x0 + SQUARE, y0 + SQUARE],
+        [x0, y0 + SQUARE],
+    ]
+    .map(map);
+    (0..4)
+        .map(|i| {
+            let a = corners[i];
+            let b = corners[(i + 1) % 4];
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+        })
+        .sum::<f64>()
+        / 4.0
+}
+
+pub fn marks_mask(moves: &[(Square, Square)], side: Side, size: u32) -> Vec<bool> {
+    let Some(mut pixmap) = Pixmap::new(size, size) else {
+        return vec![false; (size * size) as usize];
+    };
+    let scale = size as f64;
+    let paint = solid([255, 255, 255, 255]);
+    let stroke = Stroke {
+        width: (BRACKET_WIDTH * SQUARE * scale) as f32 + 1.5,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    for (from, to) in moves {
+        let mut lines = bracket_lines(*from, side, false);
+        lines.extend(bracket_lines(*to, side, true));
+        if let Some(path) = lines_path(&lines, |p| mul(p, scale)) {
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        let [right, top] = mul(badge_anchor(*to, side), scale);
+        let w = 0.6 * SQUARE * scale;
+        let h = 0.27 * SQUARE * scale;
+        if let Some(rect) = Rect::from_xywh(
+            (right - w) as f32 - 1.0,
+            top as f32 - 1.0,
+            w as f32 + 2.0,
+            h as f32 + 2.0,
+        ) {
+            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+    }
+    pixmap.pixels().iter().map(|p| p.alpha() > 0).collect()
+}
+
+fn polygon_path(polygons: &[Vec<[f64; 2]>], map: impl Fn([f64; 2]) -> [f64; 2]) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    for polygon in polygons {
+        let mut points = polygon.iter().map(|p| map(*p));
+        let first = points.next()?;
+        pb.move_to(first[0] as f32, first[1] as f32);
+        for p in points {
+            pb.line_to(p[0] as f32, p[1] as f32);
+        }
+        pb.close();
+    }
+    pb.finish()
+}
+
+fn solid(color: [u8; 4]) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    paint.anti_alias = true;
+    paint
+}
+
+fn load_font() -> Option<FontArc> {
+    let mut candidates = Vec::new();
+    if let Ok(output) = Command::new("fc-match")
+        .args(["-f", "%{file}", "sans-serif:bold"])
+        .output()
+        && output.status.success()
+    {
+        candidates.push(PathBuf::from(
+            String::from_utf8_lossy(&output.stdout).trim(),
+        ));
+    }
+    for path in [
+        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    ] {
+        candidates.push(PathBuf::from(path));
+    }
+    candidates
+        .into_iter()
+        .filter_map(|path| fs::read(path).ok())
+        .find_map(|data| FontArc::try_from_vec(data).ok())
+}
+
+pub struct Renderer {
+    homography: Homography,
+    corners: [[f64; 2]; 4],
+    config: OverlayConfig,
+    font: Option<FontArc>,
+}
+
+impl Renderer {
+    pub fn new(config: &Config) -> Result<Renderer> {
+        let font = load_font();
+        if font.is_none() {
+            eprintln!(
+                "warning: no font found (install fontconfig or a TTF font); the eval label will not be shown"
+            );
+        }
+        Ok(Renderer {
+            homography: config.homography()?,
+            corners: config.corners,
+            config: config.overlay.clone(),
+            font,
+        })
+    }
+
+    fn text_width(&self, text: &str, px: f32) -> f32 {
+        let Some(font) = &self.font else { return 0.0 };
+        let scaled = font.as_scaled(PxScale::from(px));
+        text.chars()
+            .map(|c| scaled.h_advance(scaled.glyph_id(c)))
+            .sum()
+    }
+
+    fn draw_text(&self, pixmap: &mut Pixmap, text: &str, x: f32, baseline: f32, px: f32) {
+        let Some(font) = &self.font else { return };
+        let scaled = font.as_scaled(PxScale::from(px));
+        let width = pixmap.width() as i32;
+        let height = pixmap.height() as i32;
+        let data = pixmap.data_mut();
+        let mut caret = x;
+        for c in text.chars() {
+            let id = scaled.glyph_id(c);
+            let glyph = id.with_scale_and_position(PxScale::from(px), point(caret, baseline));
+            caret += scaled.h_advance(id);
+            let Some(outline) = font.outline_glyph(glyph) else {
+                continue;
+            };
+            let bounds = outline.px_bounds();
+            outline.draw(|gx, gy, coverage| {
+                let px_x = bounds.min.x as i32 + gx as i32;
+                let px_y = bounds.min.y as i32 + gy as i32;
+                if px_x < 0 || px_y < 0 || px_x >= width || px_y >= height {
+                    return;
+                }
+                let i = ((px_y * width + px_x) * 4) as usize;
+                let a = coverage.clamp(0.0, 1.0);
+                for channel in 0..4 {
+                    let dst = data[i + channel] as f32;
+                    data[i + channel] = (255.0 * a + dst * (1.0 - a)).round() as u8;
+                }
+            });
+        }
+    }
+
+    fn draw_label(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        background: [u8; 4],
+        map: &impl Fn([f64; 2]) -> [f64; 2],
+        scale: f64,
+    ) {
+        if self.font.is_none() {
+            return;
+        }
+        let px = (self.config.font_size * scale) as f32;
+        let pad = px * 0.4;
+        let w = self.text_width(text, px) + pad * 2.0;
+        let h = px * 1.4;
+        let gap = (10.0 * scale) as f32;
+        let [tl, tr, _, bl] = self.corners.map(map);
+        let (x, y) = match self.config.label {
+            LabelPosition::Left => (tl[0] as f32 - gap - w, tl[1] as f32),
+            LabelPosition::Right => (tr[0] as f32 + gap, tr[1] as f32),
+            LabelPosition::Above => (tl[0] as f32, tl[1] as f32 - gap - h),
+            LabelPosition::Below => (bl[0] as f32, bl[1] as f32 + gap),
+        };
+        let x = x.clamp(0.0, (pixmap.width() as f32 - w).max(0.0));
+        let y = y.clamp(0.0, (pixmap.height() as f32 - h).max(0.0));
+        if let Some(path) = rounded_rect(x, y, w, h, h * 0.25) {
+            pixmap.fill_path(
+                &path,
+                &solid(background),
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        self.draw_text(pixmap, text, x + pad, y + h * 0.5 + px * 0.36, px);
+    }
+
+    pub fn render(
+        &self,
+        scene: &Scene,
+        origin: [f64; 2],
+        scale: f64,
+        width: u32,
+        height: u32,
+    ) -> Option<Pixmap> {
+        let mut pixmap = Pixmap::new(width.max(1), height.max(1))?;
+        if !scene.visible {
+            return Some(pixmap);
+        }
+        let to_surface =
+            |p: [f64; 2]| -> [f64; 2] { [(p[0] - origin[0]) * scale, (p[1] - origin[1]) * scale] };
+        let board = |p: [f64; 2]| to_surface(self.homography.apply(p));
+        let screen = |p: [f64; 2]| to_surface(p);
+        self.draw_brackets(&mut pixmap, scene, &board);
+        if scene.lost_sync {
+            let m = 0.012;
+            let frame = vec![[-m, -m], [1.0 + m, -m], [1.0 + m, 1.0 + m], [-m, 1.0 + m]];
+            if let Some(path) = polygon_path(&[frame], board) {
+                let stroke = Stroke {
+                    width: (4.0 * scale) as f32,
+                    line_join: LineJoin::Round,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(
+                    &path,
+                    &solid([235, 50, 50, 230]),
+                    &stroke,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            self.draw_label(&mut pixmap, "LOST SYNC", [200, 30, 30, 230], &screen, scale);
+        }
+        Some(pixmap)
+    }
+
+    fn draw_brackets(
+        &self,
+        pixmap: &mut Pixmap,
+        scene: &Scene,
+        board: &impl Fn([f64; 2]) -> [f64; 2],
+    ) {
+        let Some((from, to)) = scene.best else {
+            return;
+        };
+        let badge = scene.label.as_ref().filter(|_| self.font.is_some());
+        let paint = solid(BRACKET_COLOR);
+        for (sq, skip) in [(from, false), (to, badge.is_some())] {
+            let size = square_size(sq, scene.side, board);
+            let stroke = Stroke {
+                width: (BRACKET_WIDTH * size) as f32,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            if let Some(path) = lines_path(&bracket_lines(sq, scene.side, skip), board) {
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+        }
+        let Some(text) = badge else { return };
+        let size = square_size(to, scene.side, board) as f32;
+        let px = BADGE_TEXT as f32 * size;
+        let pad = px * 0.32;
+        let w = self.text_width(text, px) + pad * 2.0;
+        let h = px * 1.35;
+        let [right, top] = board(badge_anchor(to, scene.side)).map(|v| v as f32);
+        let x = right - w;
+        if let Some(path) = rounded_rect(x, top, w, h, h * 0.3) {
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        self.draw_text(pixmap, text, x + pad, top + h * 0.5 + px * 0.36, px);
+    }
+}
+
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let rect = Rect::from_xywh(x, y, w, h)?;
+    let r = r.min(w / 2.0).min(h / 2.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(rect.left() + r, rect.top());
+    pb.line_to(rect.right() - r, rect.top());
+    pb.quad_to(rect.right(), rect.top(), rect.right(), rect.top() + r);
+    pb.line_to(rect.right(), rect.bottom() - r);
+    pb.quad_to(rect.right(), rect.bottom(), rect.right() - r, rect.bottom());
+    pb.line_to(rect.left() + r, rect.bottom());
+    pb.quad_to(rect.left(), rect.bottom(), rect.left(), rect.bottom() - r);
+    pb.line_to(rect.left(), rect.top() + r);
+    pb.quad_to(rect.left(), rect.top(), rect.left() + r, rect.top());
+    pb.close();
+    pb.finish()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SurfaceRect {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+}
+
+struct OverlayApp {
+    registry_state: RegistryState,
+    output_state: OutputState,
+    compositor: CompositorState,
+    shm: Shm,
+    layer: Option<LayerSurface>,
+    pool: SlotPool,
+    renderer: Renderer,
+    scene: Scene,
+    rect: SurfaceRect,
+    size: (u32, u32),
+    scale: i32,
+    configured: bool,
+    exit: bool,
+    _input_region: Option<Region>,
+}
+
+impl OverlayApp {
+    fn draw(&mut self) {
+        let Some(layer) = &self.layer else { return };
+        if !self.configured {
+            return;
+        }
+        let scale = self.scale.max(1);
+        let w = self.size.0 * scale as u32;
+        let h = self.size.1 * scale as u32;
+        let Some(pixmap) = self.renderer.render(
+            &self.scene,
+            [self.rect.x as f64, self.rect.y as f64],
+            scale as f64,
+            w,
+            h,
+        ) else {
+            return;
+        };
+        let stride = w as i32 * 4;
+        let (buffer, canvas) =
+            match self
+                .pool
+                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("warning: could not allocate an overlay buffer: {e}");
+                    return;
+                }
+            };
+        for (dst, src) in canvas
+            .chunks_exact_mut(4)
+            .zip(pixmap.data().chunks_exact(4))
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        let surface = layer.wl_surface();
+        surface.set_buffer_scale(scale);
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        if let Err(e) = buffer.attach_to(surface) {
+            eprintln!("warning: could not attach the overlay buffer: {e}");
+            return;
+        }
+        layer.commit();
+    }
+}
+
+impl CompositorHandler for OverlayApp {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        if new_factor != self.scale {
+            self.scale = new_factor;
+            self.draw();
+        }
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for OverlayApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for OverlayApp {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.exit = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        let (w, h) = configure.new_size;
+        self.size = (
+            if w == 0 { self.rect.w } else { w },
+            if h == 0 { self.rect.h } else { h },
+        );
+        self.configured = true;
+        self.draw();
+    }
+}
+
+impl ShmHandler for OverlayApp {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl ProvidesRegistryState for OverlayApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState];
+}
+
+delegate_registry!(OverlayApp);
+
+delegate_dispatch2!(OverlayApp);
+
+pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
+    let conn = Connection::connect_to_env().map_err(|e| {
+        anyhow!("cannot connect to the Wayland display ({e}); is WAYLAND_DISPLAY set? Use `run --no-overlay` to run without the overlay")
+    })?;
+    let (globals, mut event_queue) =
+        registry_queue_init::<OverlayApp>(&conn).context("reading the Wayland globals")?;
+    let qh = event_queue.handle();
+    let compositor =
+        CompositorState::bind(&globals, &qh).context("wl_compositor is not available")?;
+    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|_| {
+        anyhow!("the compositor does not support wlr-layer-shell, which the overlay needs; use `run --no-overlay`")
+    })?;
+    let shm = Shm::bind(&globals, &qh).context("wl_shm is not available")?;
+    let pool = SlotPool::new(256 * 256 * 4, &shm).context("creating the overlay buffer pool")?;
+    let board = config.board_rect();
+    let pad = (config.overlay.font_size * 7.0).max(80.0) as i32;
+    let mut app = OverlayApp {
+        registry_state: RegistryState::new(&globals),
+        output_state: OutputState::new(&globals, &qh),
+        compositor,
+        shm,
+        layer: None,
+        pool,
+        renderer: Renderer::new(config)?,
+        scene: Scene::empty(config.side),
+        rect: SurfaceRect {
+            x: board.x - pad,
+            y: board.y - pad,
+            w: board.w + 2 * pad as u32,
+            h: board.h + 2 * pad as u32,
+        },
+        size: (1, 1),
+        scale: 1,
+        configured: false,
+        exit: false,
+        _input_region: None,
+    };
+    event_queue
+        .roundtrip(&mut app)
+        .context("talking to the compositor")?;
+    event_queue
+        .roundtrip(&mut app)
+        .context("talking to the compositor")?;
+    let center = [
+        board.x as f64 + board.w as f64 / 2.0,
+        board.y as f64 + board.h as f64 / 2.0,
+    ];
+    let outputs: Vec<_> = app
+        .output_state
+        .outputs()
+        .filter_map(|o| app.output_state.info(&o).map(|info| (o, info)))
+        .collect();
+    let chosen = outputs
+        .iter()
+        .find(
+            |(_, info)| match (info.logical_position, info.logical_size) {
+                (Some((x, y)), Some((w, h))) => {
+                    center[0] >= x as f64
+                        && center[0] < (x + w) as f64
+                        && center[1] >= y as f64
+                        && center[1] < (y + h) as f64
+                }
+                _ => false,
+            },
+        )
+        .or(outputs.first());
+    let (output, origin, size) = match chosen {
+        Some((output, info)) => (
+            Some(output.clone()),
+            info.logical_position.unwrap_or((0, 0)),
+            info.logical_size,
+        ),
+        None => (None, (0, 0), None),
+    };
+    if let Some((_, info)) = chosen {
+        app.scale = info.scale_factor.max(1);
+    }
+    let mut rect = app.rect;
+    rect.x = rect.x.max(origin.0);
+    rect.y = rect.y.max(origin.1);
+    if let Some((w, h)) = size {
+        let right = (app.rect.x + app.rect.w as i32).min(origin.0 + w);
+        let bottom = (app.rect.y + app.rect.h as i32).min(origin.1 + h);
+        rect.w = (right - rect.x).max(1) as u32;
+        rect.h = (bottom - rect.y).max(1) as u32;
+    } else {
+        rect.w = (app.rect.x + app.rect.w as i32 - rect.x).max(1) as u32;
+        rect.h = (app.rect.y + app.rect.h as i32 - rect.y).max(1) as u32;
+    }
+    app.rect = rect;
+    let surface = app.compositor.create_surface(&qh);
+    let layer = layer_shell.create_layer_surface(
+        &qh,
+        surface,
+        Layer::Overlay,
+        Some("chess-helper"),
+        output.as_ref(),
+    );
+    layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+    layer.set_margin(rect.y - origin.1, 0, 0, rect.x - origin.0);
+    layer.set_size(rect.w, rect.h);
+    layer.set_exclusive_zone(-1);
+    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let region = Region::new(&app.compositor).context("creating the input region")?;
+    layer
+        .wl_surface()
+        .set_input_region(Some(region.wl_region()));
+    layer.commit();
+    app.layer = Some(layer);
+    app._input_region = Some(region);
+
+    let mut event_loop: EventLoop<OverlayApp> =
+        EventLoop::try_new().context("creating the overlay event loop")?;
+    WaylandSource::new(conn.clone(), event_queue)
+        .insert(event_loop.handle())
+        .map_err(|e| anyhow!("watching the Wayland connection: {e}"))?;
+    event_loop
+        .handle()
+        .insert_source(messages, |event, _, app| match event {
+            ChannelEvent::Msg(OverlayMsg::Scene(scene)) => {
+                if app.scene != scene {
+                    app.scene = scene;
+                    app.draw();
+                }
+            }
+            ChannelEvent::Msg(OverlayMsg::Quit) | ChannelEvent::Closed => app.exit = true,
+        })
+        .map_err(|e| anyhow!("watching overlay updates: {e}"))?;
+    while !app.exit {
+        event_loop
+            .dispatch(None, &mut app)
+            .context("overlay event loop failed")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Side;
+    use shakmaty::Square;
+
+    #[test]
+    fn mask_covers_corners_and_badge_but_not_the_piece() {
+        let mask = marks_mask(&[(Square::E2, Square::E4)], Side::White, 256);
+        let at = |x: usize, y: usize| mask[y * 256 + x];
+        let (fx, fy) = (4 * 32, 6 * 32);
+        let (tx, ty) = (4 * 32, 4 * 32);
+        assert!(at(fx + 3, fy + 3));
+        assert!(at(fx + 28, fy + 28));
+        assert!(!at(fx + 16, fy + 16));
+        assert!(at(tx + 27, ty + 3));
+        assert!(!at(tx + 16, ty + 20));
+        assert!(!at(16, 16));
+    }
+
+    #[test]
+    fn marks_leave_most_of_the_squares_readable() {
+        let mask = marks_mask(&[(Square::G1, Square::F3)], Side::White, 256);
+        let base = crate::detection::square_mask(true);
+        for (col, row) in [(6usize, 7usize), (5, 5)] {
+            let mut readable = 0;
+            for y in 0..32 {
+                for x in 0..32 {
+                    if base[y * 32 + x] && !mask[(row * 32 + y) * 256 + col * 32 + x] {
+                        readable += 1;
+                    }
+                }
+            }
+            let fraction = readable as f64 / 1024.0;
+            eprintln!("square ({col},{row}) readable {fraction:.2}");
+            assert!(
+                fraction > 0.35,
+                "only {fraction:.2} of the square is readable"
+            );
+        }
+    }
+
+    #[test]
+    fn brackets_follow_the_side() {
+        let white = bracket_lines(Square::A1, Side::White, false);
+        let black = bracket_lines(Square::A1, Side::Black, false);
+        assert!(white[0][1][0] < 0.125 && white[0][1][1] > 0.875);
+        assert!(black[0][1][0] > 0.875 && black[0][1][1] < 0.125);
+        assert_eq!(bracket_lines(Square::E4, Side::White, true).len(), 3);
+    }
+}

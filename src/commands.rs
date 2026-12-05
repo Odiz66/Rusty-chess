@@ -1,0 +1,765 @@
+use crate::calibration::Homography;
+use crate::capture::Capturer;
+use crate::config::{Config, Side, config_dir, templates_dir};
+use crate::detection::{Detector, FEATURE_BOARD, Flattener};
+use crate::engine::{Analysis, Engine, EngineEvent};
+use crate::ipc::Command;
+use crate::overlay::{OverlayMsg, Scene};
+use crate::tracking::{TrackEvent, Tracker};
+use crate::{calibration, detection, ipc, overlay};
+use anyhow::{Context, Result, anyhow};
+use shakmaty::fen::Fen;
+use shakmaty::san::San;
+use shakmaty::uci::UciMove;
+use shakmaty::{Chess, Position, Square};
+use smithay_client_toolkit::reexports::calloop::channel as overlay_channel;
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn make_capturer(config: &Config, image: Option<&Path>) -> Result<Capturer> {
+    match image {
+        Some(path) => Capturer::from_image(path),
+        None => Capturer::new(config.capture.backend),
+    }
+}
+
+pub fn cmd_calibrate(
+    manual: bool,
+    corners: Option<String>,
+    side: Option<Side>,
+    no_learn: bool,
+    delay: u64,
+    image: Option<PathBuf>,
+) -> Result<()> {
+    let delay = if image.is_some() { 0 } else { delay };
+    let existing = Config::load().ok();
+    let side = side
+        .or(existing.as_ref().map(|c| c.side))
+        .unwrap_or(Side::White);
+    let mut learn_delay = 0;
+    let corners = match corners {
+        Some(text) => {
+            learn_delay = delay;
+            calibration::parse_corners(&text)?
+        }
+        None if manual => {
+            println!("Show the starting position in the game. Press Escape to cancel.");
+            calibration::countdown(delay, "Picking the corners")?;
+            let corners = calibration::pick_corners()?;
+            if image.is_none() {
+                thread::sleep(Duration::from_secs(1));
+            }
+            corners
+        }
+        None => {
+            let backend = existing
+                .as_ref()
+                .map(|c| c.capture.backend)
+                .unwrap_or_default();
+            let mut capturer = match image.as_deref() {
+                Some(path) => Capturer::from_image(path)?,
+                None => Capturer::new(backend)?,
+            };
+            println!("Show the starting position in the game.");
+            calibration::countdown(delay, "Looking for the board")?;
+            let frame = capturer.capture_screen()?;
+            calibration::find_board(&frame).ok_or_else(|| {
+                anyhow!(
+                    "could not find the chess board on screen. Make sure the whole board is visible, or run `chess-helper calibrate --manual` to click its corners"
+                )
+            })?
+        }
+    };
+    calibration::save_calibration(corners, side)?;
+    if no_learn {
+        println!("Run `chess-helper learn` at the starting position to learn the piece templates.");
+        return Ok(());
+    }
+    cmd_learn(image.as_deref(), learn_delay)
+}
+
+pub fn cmd_learn(image: Option<&Path>, delay: u64) -> Result<()> {
+    let mut config = Config::load()?;
+    let mut capturer = make_capturer(&config, image)?;
+    calibration::countdown(delay, "Learning the pieces from the starting position")?;
+    let frame = capturer.capture(config.board_rect())?;
+    let flat = detection::flatten(&frame, &config.homography()?);
+    let dir = templates_dir()?;
+    match detection::learn(&flat, config.side, &config.detection, &dir) {
+        Ok(result) => {
+            if result.side != config.side {
+                println!(
+                    "The pieces at the bottom are {}, so your side is now set to {}.",
+                    result.side.name(),
+                    result.side.name()
+                );
+                config.side = result.side;
+                config.save()?;
+            }
+            println!("Saved {} templates to {}", result.saved, dir.display());
+            Ok(())
+        }
+        Err(e) => {
+            let path = config_dir()?.join("learn-failed.png");
+            detection::draw_grid(&flat).save(&path).ok();
+            Err(e.context(format!(
+                "learning failed; the flattened board was saved to {}",
+                path.display()
+            )))
+        }
+    }
+}
+
+pub fn cmd_detect(debug: bool, out: &Path, image: Option<&Path>) -> Result<()> {
+    let config = Config::load()?;
+    let mut capturer = make_capturer(&config, image)?;
+    let h = config.homography()?;
+    let started = Instant::now();
+    let frame = capturer.capture(config.board_rect())?;
+    let captured = started.elapsed();
+    let flattener = detection::Flattener::new(&frame, &h);
+    let prepared = started.elapsed();
+    let flat = flattener.flatten(&frame);
+    let flattened = started.elapsed();
+    if debug {
+        std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
+        let board_path = out.join("chess-helper-board.png");
+        detection::draw_grid(&flat)
+            .save(&board_path)
+            .with_context(|| format!("writing {}", board_path.display()))?;
+        println!("Saved {}", board_path.display());
+        println!(
+            "Capture: {} x {} px at scale {:.2}",
+            frame.image.width(),
+            frame.image.height(),
+            frame.scale[0]
+        );
+    }
+    let save_mask = |palette: &detection::Palette| -> Result<()> {
+        let mask_path = out.join("chess-helper-mask.png");
+        detection::debug_mask_image(
+            &flat,
+            &detection::square_mask(config.detection.mask_label_corners),
+            config.detection.foreground_threshold as f32,
+            palette,
+        )
+        .save(&mask_path)
+        .with_context(|| format!("writing {}", mask_path.display()))?;
+        println!("Saved {}", mask_path.display());
+        Ok(())
+    };
+    let templates = match detection::load_templates(&templates_dir()?) {
+        Ok(t) => t,
+        Err(e) if debug => {
+            save_mask(&detection::Palette::default())?;
+            println!("{e:#}");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    let mut detector = Detector::new(templates, config.detection.clone());
+    if debug {
+        save_mask(detector.palette())?;
+    }
+    let det = detector.detect(&flat, None);
+    let classified = started.elapsed();
+    if debug {
+        println!();
+        println!(
+            "Board as seen on screen (? = unreadable), match distance, and margin to the next best guess:"
+        );
+        for row in 0..8 {
+            let line: String = (0..8)
+                .map(|col| format!("{} ", det.cell(col, row).symbol()))
+                .collect();
+            let distances: String = (0..8)
+                .map(|col| format!("{:5.1}", det.distances[row * 8 + col]))
+                .collect();
+            let margins: String = (0..8)
+                .map(|col| {
+                    let i = row * 8 + col;
+                    let margin = det.runner_up[i] - det.distances[i];
+                    if margin.is_finite() {
+                        format!("{margin:6.1}")
+                    } else {
+                        "     -".to_string()
+                    }
+                })
+                .collect();
+            println!("  {line}  {distances}   {margins}");
+        }
+        println!(
+            "  Lower distance is a better match; squares above {:.0} are unreadable. A small margin means a guess that is easy to confuse.",
+            config.detection.unknown_distance
+        );
+        println!();
+        println!(
+            "Timing: capture {:.0} ms, setup {:.0} ms, flatten {:.0} ms, classify {:.0} ms",
+            captured.as_secs_f64() * 1000.0,
+            (prepared - captured).as_secs_f64() * 1000.0,
+            (flattened - prepared).as_secs_f64() * 1000.0,
+            (classified - flattened).as_secs_f64() * 1000.0
+        );
+    }
+    let (board, unknown) = detection::board_from_detection(&det, config.side);
+    let setup = detection::setup_from_board(board, config.side.color());
+    let fen = Fen::try_from_setup(setup).unwrap_or_else(|e| e.ignore());
+    println!("{fen}");
+    if !unknown.is_empty() {
+        let names: Vec<String> = unknown.iter().map(|s| s.to_string()).collect();
+        eprintln!(
+            "warning: {} square(s) could not be read and are shown as empty: {}",
+            unknown.len(),
+            names.join(" ")
+        );
+    }
+    Ok(())
+}
+
+pub fn cmd_client(command: Command) -> Result<()> {
+    let reply = ipc::send(command)?;
+    match reply.strip_prefix("error: ") {
+        Some(message) => Err(anyhow!("{message}")),
+        None => {
+            println!("{reply}");
+            announce(&reply);
+            Ok(())
+        }
+    }
+}
+
+pub fn notify(message: &str, error: bool) {
+    let sent = std::process::Command::new("notify-send")
+        .args(["-a", "chess-helper", "-t", "3000"])
+        .args(if error {
+            ["-u", "critical"]
+        } else {
+            ["-u", "low"]
+        })
+        .args(["chess-helper", message])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !sent {
+        let (icon, color) = if error {
+            ("3", "rgb(ff5050)")
+        } else {
+            ("1", "0")
+        };
+        std::process::Command::new("hyprctl")
+            .args([
+                "notify",
+                icon,
+                "3000",
+                color,
+                &format!("chess-helper: {message}"),
+            ])
+            .output()
+            .ok();
+    }
+}
+
+pub fn announce(message: &str) {
+    if !std::io::stdout().is_terminal() {
+        notify(message, false);
+    }
+}
+
+fn read_terminal_commands(tx: mpsc::Sender<Event>) {
+    thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            match Command::parse(&line) {
+                Some(command) => {
+                    if tx.send(Event::Command(command, None)).is_err() {
+                        return;
+                    }
+                }
+                None => println!(
+                    "Unknown command {:?}. Use t (toggle), r (resync), f (flip), s (status) or q (quit).",
+                    line.trim()
+                ),
+            }
+        }
+    });
+}
+
+pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool) -> Result<()> {
+    let config = Config::load()?;
+    let started = format!(
+        "started, Stockfish {} threads, {} MB",
+        config.engine.effective_threads(),
+        config.engine.effective_hash_mb()
+    );
+    let templates = detection::load_templates(&templates_dir()?)?;
+    let (tx, rx) = mpsc::channel();
+    let ipc_tx = tx.clone();
+    let _server = ipc::Server::start(move |command| {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if ipc_tx
+            .send(Event::Command(command, Some(reply_tx)))
+            .is_err()
+        {
+            return "error: chess-helper is shutting down".to_string();
+        }
+        reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap_or_else(|_| "error: chess-helper did not answer".to_string())
+    })?;
+    read_terminal_commands(tx.clone());
+    if no_overlay {
+        let session = Session::start(config, templates, image, tx, None)?;
+        announce(&started);
+        return run_session(session, rx);
+    }
+    let (overlay_tx, overlay_rx) = overlay_channel::channel();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let session_config = config.clone();
+    let quit_tx = tx.clone();
+    let worker = thread::Builder::new()
+        .name("session".into())
+        .spawn(move || -> Result<()> {
+            let session = match Session::start(
+                session_config,
+                templates,
+                image,
+                tx,
+                Some(overlay_tx.clone()),
+            ) {
+                Ok(session) => {
+                    ready_tx.send(Ok(())).ok();
+                    session
+                }
+                Err(e) => {
+                    ready_tx.send(Err(e)).ok();
+                    return Ok(());
+                }
+            };
+            let result = run_session(session, rx);
+            overlay_tx.send(OverlayMsg::Quit).ok();
+            result
+        })?;
+    ready_rx
+        .recv()
+        .map_err(|_| anyhow!("the session stopped during startup"))??;
+    announce(&started);
+    let overlay_result = overlay::run(&config, overlay_rx);
+    quit_tx.send(Event::Command(Command::Quit, None)).ok();
+    let session_result = worker
+        .join()
+        .map_err(|_| anyhow!("the session thread panicked"))?;
+    overlay_result.and(session_result)
+}
+
+enum Event {
+    Engine(EngineEvent),
+    Command(Command, Option<mpsc::Sender<String>>),
+}
+
+const MASK_LINGER: Duration = Duration::from_millis(1500);
+
+struct ShownMarks {
+    moves: Vec<(Square, Square)>,
+    side: Side,
+    hidden_at: Option<Instant>,
+}
+
+struct Session {
+    config: Config,
+    capturer: Capturer,
+    homography: Homography,
+    flattener: Option<Flattener>,
+    detector: Detector,
+    tracker: Tracker,
+    engine: Engine,
+    analysis_id: u64,
+    latest: Option<Analysis>,
+    capture_errors: u32,
+    visible: bool,
+    lost: bool,
+    overlay: Option<overlay_channel::Sender<OverlayMsg>>,
+    scene: Option<Scene>,
+    shown: Vec<ShownMarks>,
+    mask: Option<Vec<bool>>,
+}
+
+fn san_line(position: &Chess, uci: &[String], max: usize) -> String {
+    let mut pos = position.clone();
+    let mut out = Vec::new();
+    for text in uci.iter().take(max) {
+        let Ok(m) = text
+            .parse::<UciMove>()
+            .map_err(|_| ())
+            .and_then(|u| u.to_move(&pos).map_err(|_| ()))
+        else {
+            out.push(text.clone());
+            break;
+        };
+        out.push(San::from_move(&pos, m).to_string());
+        pos.play_unchecked(m);
+    }
+    out.join(" ")
+}
+
+impl Session {
+    fn start(
+        config: Config,
+        templates: detection::Templates,
+        image: Option<PathBuf>,
+        tx: mpsc::Sender<Event>,
+        overlay: Option<overlay_channel::Sender<OverlayMsg>>,
+    ) -> Result<Session> {
+        let capturer = make_capturer(&config, image.as_deref())?;
+        let engine = Engine::start(&config.engine, move |e| {
+            tx.send(Event::Engine(e)).ok();
+        })?;
+        let mut session = Session {
+            homography: config.homography()?,
+            detector: Detector::new(templates, config.detection.clone()),
+            tracker: Tracker::new(
+                config.side,
+                config.detection.stable_frames,
+                Duration::from_secs_f64(config.detection.resync_seconds.max(0.3)),
+            ),
+            config,
+            capturer,
+            flattener: None,
+            engine,
+            analysis_id: 0,
+            latest: None,
+            capture_errors: 0,
+            visible: true,
+            lost: false,
+            overlay,
+            scene: None,
+            shown: Vec::new(),
+            mask: None,
+        };
+        session.publish();
+        Ok(session)
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        self.expire_mask();
+        let frame = match self.capturer.capture(self.config.board_rect()) {
+            Ok(frame) => {
+                self.capture_errors = 0;
+                frame
+            }
+            Err(e) => {
+                self.capture_errors += 1;
+                if self.capture_errors == 1 || self.capture_errors.is_multiple_of(20) {
+                    eprintln!("warning: capture failed: {e:#}");
+                }
+                return Ok(());
+            }
+        };
+        if !self.flattener.as_ref().is_some_and(|f| f.fits(&frame)) {
+            self.flattener = Some(Flattener::new(&frame, &self.homography));
+        }
+        let Some(flattener) = &self.flattener else {
+            return Ok(());
+        };
+        let flat = flattener.flatten(&frame);
+        let det = self.detector.detect(&flat, self.mask.as_deref());
+        let before = self.tracker.position().clone();
+        match self.tracker.update(&det, Instant::now()) {
+            Ok(event) => self.handle(event, &before),
+            Err(e) => {
+                println!("{e:#}. Fix the board view and resync again.");
+                self.lost = true;
+                self.analysis_id += 1;
+                self.latest = None;
+                self.engine.stop();
+                self.publish();
+            }
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, event: TrackEvent, before: &Chess) {
+        match event {
+            TrackEvent::Nothing => return,
+            TrackEvent::Moved(moves) => {
+                let mut pos = before.clone();
+                let names: Vec<String> = moves
+                    .iter()
+                    .map(|m| {
+                        let san = San::from_move(&pos, *m).to_string();
+                        pos.play_unchecked(*m);
+                        san
+                    })
+                    .collect();
+                println!("Move: {}", names.join(" "));
+            }
+            TrackEvent::NewGame => {
+                println!("New game, you play {}", self.tracker.side().name());
+                self.engine.new_game();
+            }
+            TrackEvent::SideChanged(side) => {
+                println!("New game, you play {}", side.name());
+                self.engine.new_game();
+                self.save_side(side);
+            }
+            TrackEvent::LostSync => {
+                println!(
+                    "Lost sync: the board cannot be read as a chess position. Clear the board view, or resync."
+                );
+                self.lost = true;
+                self.analysis_id += 1;
+                self.latest = None;
+                self.engine.stop();
+                self.publish();
+                return;
+            }
+            TrackEvent::Recovered => println!("Synced: {}", self.tracker.fen()),
+            TrackEvent::Resynced => println!(
+                "Missed a move; read the position from the board: {}",
+                self.tracker.fen()
+            ),
+        }
+        self.lost = false;
+        self.position_changed();
+    }
+
+    fn save_side(&mut self, side: Side) {
+        self.config.side = side;
+        match Config::load() {
+            Ok(mut stored) => {
+                stored.side = side;
+                if let Err(e) = stored.save() {
+                    eprintln!("warning: could not save the side: {e:#}");
+                }
+            }
+            Err(e) => eprintln!("warning: could not save the side: {e:#}"),
+        }
+    }
+
+    fn command(&mut self, command: Command) -> (bool, String) {
+        let reply = match command {
+            Command::Toggle => {
+                self.visible = !self.visible;
+                self.publish();
+                if self.visible {
+                    "hints shown"
+                } else {
+                    "hints hidden"
+                }
+                .to_string()
+            }
+            Command::Resync => {
+                self.tracker.request_resync();
+                "resyncing from the board".to_string()
+            }
+            Command::Flip => {
+                self.tracker.flip();
+                let side = self.tracker.side();
+                self.save_side(side);
+                self.analysis_id += 1;
+                self.latest = None;
+                self.engine.stop();
+                self.publish();
+                format!("you now play {}; resyncing", side.name())
+            }
+            Command::Status => format!(
+                "{} | you play {} | {} | hints {}",
+                self.tracker.fen(),
+                self.tracker.side().name(),
+                if self.lost {
+                    "LOST SYNC"
+                } else if self.tracker.is_synced() {
+                    "in sync"
+                } else {
+                    "waiting for the board"
+                },
+                if self.visible { "shown" } else { "hidden" }
+            ),
+            Command::Quit => return (false, "stopping".to_string()),
+        };
+        (true, reply)
+    }
+
+    fn position_changed(&mut self) {
+        self.analysis_id += 1;
+        self.latest = None;
+        let pos = self.tracker.position();
+        if self.tracker.is_my_turn() && !pos.legal_moves().is_empty() {
+            self.engine.analyze(
+                self.analysis_id,
+                self.tracker.uci_position(),
+                self.config.engine.think_ms,
+            );
+        } else {
+            self.engine.stop();
+        }
+        self.publish();
+    }
+
+    fn analysis(&mut self, analysis: Analysis) {
+        if analysis.id != self.analysis_id || !analysis.done {
+            return;
+        }
+        if analysis.done && !analysis.lines.is_empty() {
+            let pos = self.tracker.position();
+            let parts: Vec<String> = analysis
+                .lines
+                .iter()
+                .map(|line| {
+                    format!(
+                        "{} ({}, depth {})",
+                        san_line(pos, &line.moves, 3),
+                        line.score.label(),
+                        line.depth
+                    )
+                })
+                .collect();
+            println!("Best: {}", parts.join(" | "));
+        }
+        if !analysis.lines.is_empty() {
+            self.latest = Some(analysis);
+        }
+        self.publish();
+    }
+
+    fn scene(&self) -> Scene {
+        let mut scene = Scene::empty(self.tracker.side());
+        scene.visible = self.visible;
+        scene.lost_sync = self.lost;
+        if !self.lost
+            && self.tracker.is_my_turn()
+            && let Some(analysis) = &self.latest
+        {
+            if let Some(Ok(UciMove::Normal { from, to, .. })) = analysis
+                .lines
+                .first()
+                .and_then(|line| line.moves.first())
+                .map(|m| m.parse::<UciMove>())
+            {
+                scene.best = Some((from, to));
+            }
+            scene.label = analysis.lines.first().map(|l| l.score.label());
+        }
+        scene
+    }
+
+    fn publish(&mut self) {
+        let scene = self.scene();
+        if self.scene.as_ref() == Some(&scene) {
+            return;
+        }
+        self.track_shown_marks(&scene);
+        if let Some(overlay) = &self.overlay {
+            overlay.send(OverlayMsg::Scene(scene.clone())).ok();
+        }
+        self.scene = Some(scene);
+    }
+
+    fn track_shown_marks(&mut self, scene: &Scene) {
+        let moves: Vec<(Square, Square)> = if scene.visible && self.overlay.is_some() {
+            scene.best.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let unchanged = self
+            .shown
+            .iter()
+            .any(|s| s.hidden_at.is_none() && s.moves == moves && s.side == scene.side);
+        if unchanged || (moves.is_empty() && self.shown.iter().all(|s| s.hidden_at.is_some())) {
+            return;
+        }
+        let now = Instant::now();
+        for shown in &mut self.shown {
+            shown.hidden_at.get_or_insert(now);
+        }
+        if !moves.is_empty() {
+            self.shown.push(ShownMarks {
+                moves,
+                side: scene.side,
+                hidden_at: None,
+            });
+        }
+        self.rebuild_mask();
+    }
+
+    fn expire_mask(&mut self) {
+        let now = Instant::now();
+        let count = self.shown.len();
+        self.shown.retain(|s| {
+            s.hidden_at
+                .is_none_or(|t| now.duration_since(t) < MASK_LINGER)
+        });
+        if self.shown.len() != count {
+            self.rebuild_mask();
+        }
+    }
+
+    fn rebuild_mask(&mut self) {
+        if self.shown.is_empty() {
+            self.mask = None;
+            return;
+        }
+        let mut mask = vec![false; FEATURE_BOARD * FEATURE_BOARD];
+        for shown in &self.shown {
+            let part = overlay::marks_mask(&shown.moves, shown.side, FEATURE_BOARD as u32);
+            for (m, p) in mask.iter_mut().zip(part) {
+                *m |= p;
+            }
+        }
+        self.mask = Some(mask);
+    }
+}
+
+fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
+    println!(
+        "Watching the board as {}. Commands: t = toggle, r = resync, f = flip, s = status, q = quit.",
+        session.tracker.side().name()
+    );
+    let engine = &session.config.engine;
+    println!(
+        "Stockfish: {} threads, {} MB, {:.1} s per move",
+        engine.effective_threads(),
+        engine.effective_hash_mb(),
+        engine.think_ms as f64 / 1000.0
+    );
+    let period = Duration::from_secs_f64(1.0 / session.config.detection.fps.clamp(0.5, 30.0));
+    let mut next_tick = Instant::now();
+    loop {
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(wait) {
+            Ok(Event::Engine(EngineEvent::Analysis(a))) => session.analysis(a),
+            Ok(Event::Engine(EngineEvent::Failed(message))) => return Err(anyhow!(message)),
+            Ok(Event::Command(command, reply)) => {
+                let (keep_going, text) = session.command(command);
+                match reply {
+                    Some(reply) => {
+                        reply.send(text).ok();
+                    }
+                    None => println!("{text}"),
+                }
+                if !keep_going {
+                    return Ok(());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                session.tick()?;
+                next_tick += period;
+                let now = Instant::now();
+                if next_tick < now {
+                    next_tick = now + period;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}

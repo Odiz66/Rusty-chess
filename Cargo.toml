@@ -1,0 +1,22 @@
+[package]
+name = "chess-helper"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+dirs = "7"
+image = { version = "0.25", default-features = false, features = ["png", "pnm"] }
+libwayshot = { version = "0.10", default-features = false }
+serde = { version = "1", features = ["derive"] }
+shakmaty = "0.30"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+tiny-skia = "0.12"
+toml = "1"
+wayland-client = "0.31"
+
+[profile.release]
+opt-level = 3
+lto = true
