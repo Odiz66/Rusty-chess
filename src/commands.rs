@@ -137,6 +137,14 @@ pub fn cmd_detect(debug: bool, out: &Path, image: Option<&Path>) -> Result<()> {
             frame.image.height(),
             frame.scale[0]
         );
+        println!(
+            "Board in view: {}",
+            if detection::board_in_view(&flat) {
+                "yes"
+            } else {
+                "no"
+            }
+        );
     }
     let save_mask = |palette: &detection::Palette| -> Result<()> {
         let mask_path = out.join("chess-helper-mask.png");
@@ -369,6 +377,16 @@ enum Event {
 
 const MASK_LINGER: Duration = Duration::from_millis(1500);
 
+const HIDE_AFTER: Duration = Duration::from_millis(250);
+
+const BOARD_GONE: Duration = Duration::from_secs(1);
+
+const SEARCH_SOON: Duration = Duration::from_secs(2);
+
+const SEARCH_LATER: Duration = Duration::from_secs(5);
+
+const SEARCH_SLOWER_AFTER: Duration = Duration::from_secs(30);
+
 struct ShownMarks {
     moves: Vec<(Square, Square)>,
     side: Side,
@@ -388,6 +406,10 @@ struct Session {
     capture_errors: u32,
     visible: bool,
     lost: bool,
+    board_gone_since: Option<Instant>,
+    board_hidden: bool,
+    last_search: Option<Instant>,
+    search_error_shown: bool,
     overlay: Option<overlay_channel::Sender<OverlayMsg>>,
     scene: Option<Scene>,
     shown: Vec<ShownMarks>,
@@ -441,6 +463,10 @@ impl Session {
             capture_errors: 0,
             visible: true,
             lost: false,
+            board_gone_since: None,
+            board_hidden: false,
+            last_search: None,
+            search_error_shown: false,
             overlay,
             scene: None,
             shown: Vec::new(),
@@ -472,9 +498,21 @@ impl Session {
             return Ok(());
         };
         let flat = flattener.flatten(&frame);
+        let now = Instant::now();
+        if !detection::board_in_view(&flat) {
+            self.board_out_of_view(now);
+            return Ok(());
+        }
+        self.board_gone_since = None;
+        self.last_search = None;
+        if self.board_hidden {
+            self.board_hidden = false;
+            println!("The board is back in view.");
+            self.publish();
+        }
         let det = self.detector.detect(&flat, self.mask.as_deref());
         let before = self.tracker.position().clone();
-        match self.tracker.update(&det, Instant::now()) {
+        match self.tracker.update(&det, now) {
             Ok(event) => self.handle(event, &before),
             Err(e) => {
                 println!("{e:#}. Fix the board view and resync again.");
@@ -486,6 +524,80 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn board_out_of_view(&mut self, now: Instant) {
+        let since = *self.board_gone_since.get_or_insert(now);
+        let gone = now.duration_since(since);
+        if gone >= HIDE_AFTER && !self.board_hidden {
+            self.board_hidden = true;
+            println!("The board is out of view; looking for it.");
+            self.publish();
+        }
+        if gone < BOARD_GONE {
+            return;
+        }
+        let every = if gone < SEARCH_SLOWER_AFTER {
+            SEARCH_SOON
+        } else {
+            SEARCH_LATER
+        };
+        if self
+            .last_search
+            .is_some_and(|t| now.duration_since(t) < every)
+        {
+            return;
+        }
+        self.last_search = Some(now);
+        match self.capturer.capture_screen() {
+            Ok(screen) => {
+                if let Some(corners) = calibration::find_board(&screen) {
+                    self.follow_board(corners);
+                }
+            }
+            Err(e) => {
+                if !std::mem::replace(&mut self.search_error_shown, true) {
+                    eprintln!("warning: cannot look for the board: {e:#}");
+                }
+            }
+        }
+    }
+
+    fn follow_board(&mut self, corners: [[f64; 2]; 4]) {
+        let old = self.config.corners;
+        let width = |c: &[[f64; 2]; 4]| (c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1]);
+        let ratio = width(&corners) / width(&old);
+        let shift = corners
+            .iter()
+            .zip(&old)
+            .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+            .fold(0.0, f64::max);
+        if shift < 3.0 || !(0.4..=2.5).contains(&ratio) {
+            return;
+        }
+        let Some(homography) = calibration::validate_quad(&corners)
+            .ok()
+            .and_then(|()| Homography::unit_square_to(&corners))
+        else {
+            return;
+        };
+        self.config.corners = corners;
+        self.homography = homography;
+        self.flattener = None;
+        match Config::load() {
+            Ok(mut stored) => {
+                stored.corners = corners;
+                if let Err(e) = stored.save() {
+                    eprintln!("warning: could not save the new board position: {e:#}");
+                }
+            }
+            Err(e) => eprintln!("warning: could not save the new board position: {e:#}"),
+        }
+        let rounded = corners.map(|c| [c[0].round(), c[1].round()]);
+        println!("The board moved; following it to {rounded:?}.");
+        if let Some(overlay) = &self.overlay {
+            overlay.send(OverlayMsg::Board(corners)).ok();
+        }
     }
 
     fn handle(&mut self, event: TrackEvent, before: &Chess) {
@@ -578,6 +690,8 @@ impl Session {
                 self.tracker.side().name(),
                 if self.lost {
                     "LOST SYNC"
+                } else if self.board_hidden {
+                    "looking for the board"
                 } else if self.tracker.is_synced() {
                     "in sync"
                 } else {
@@ -607,26 +721,16 @@ impl Session {
     }
 
     fn analysis(&mut self, analysis: Analysis) {
-        if analysis.id != self.analysis_id || !analysis.done {
+        if analysis.id != self.analysis_id {
             return;
         }
-        if analysis.done && !analysis.lines.is_empty() {
-            let pos = self.tracker.position();
-            let parts: Vec<String> = analysis
-                .lines
-                .iter()
-                .map(|line| {
-                    format!(
-                        "{} ({}, depth {})",
-                        san_line(pos, &line.moves, 3),
-                        line.score.label(),
-                        line.depth
-                    )
-                })
-                .collect();
-            println!("Best: {}", parts.join(" | "));
-        }
-        if !analysis.lines.is_empty() {
+        if let Some(line) = &analysis.line {
+            println!(
+                "Best: {} ({}, depth {})",
+                san_line(self.tracker.position(), &line.moves, 3),
+                line.score.label(),
+                line.depth
+            );
             self.latest = Some(analysis);
         }
         self.publish();
@@ -634,21 +738,18 @@ impl Session {
 
     fn scene(&self) -> Scene {
         let mut scene = Scene::empty(self.tracker.side());
-        scene.visible = self.visible;
+        scene.visible = self.visible && !self.board_hidden;
         scene.lost_sync = self.lost;
         if !self.lost
             && self.tracker.is_my_turn()
-            && let Some(analysis) = &self.latest
+            && let Some(line) = self.latest.as_ref().and_then(|a| a.line.as_ref())
         {
-            if let Some(Ok(UciMove::Normal { from, to, .. })) = analysis
-                .lines
-                .first()
-                .and_then(|line| line.moves.first())
-                .map(|m| m.parse::<UciMove>())
+            if let Some(Ok(UciMove::Normal { from, to, .. })) =
+                line.moves.first().map(|m| m.parse::<UciMove>())
             {
                 scene.best = Some((from, to));
             }
-            scene.label = analysis.lines.first().map(|l| l.score.label());
+            scene.label = Some(line.score.label());
         }
         scene
     }
