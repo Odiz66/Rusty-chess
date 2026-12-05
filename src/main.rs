@@ -92,7 +92,9 @@ enum Cmd {
     },
     #[command(about = "Show or hide the move hints of the running instance")]
     Toggle,
-    #[command(about = "Rebuild the position from the board shown now (assumes it is your move)")]
+    #[command(
+        about = "Read the position from the board again; whose turn it is comes from the last move"
+    )]
     Resync,
     #[command(about = "Switch the side you play and resync")]
     Flip,
