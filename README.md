@@ -2,7 +2,7 @@
 
 Shows the best chess move with corner brackets on top of any chess board on your screen
 (RoChess in Roblox, chess.com, lichess and others). Written in Rust for Linux, powered by
-Stockfish 19 and made with Claude Code. Still in beta, so there are some bugs.
+Stockfish 19 and made with Claude Code.
 Only use it against bots or friends who know.
 
 ## 1. Install
