@@ -56,6 +56,17 @@ pub fn fully_known(obs: &Observation) -> bool {
     obs.iter().all(|c| *c != Cell::Unknown)
 }
 
+pub fn one_piece_lifted(board: &Board, obs: &Observation) -> bool {
+    let changed: Vec<Cell> = Square::ALL
+        .iter()
+        .map(|&sq| obs[sq as usize])
+        .zip(Square::ALL.iter().map(|&sq| expected(board, sq)))
+        .filter(|(seen, want)| seen != want)
+        .map(|(seen, _)| seen)
+        .collect();
+    changed == [Cell::Empty]
+}
+
 pub fn equals_board(board: &Board, obs: &Observation) -> bool {
     fully_known(obs) && agrees(board, obs)
 }
@@ -351,7 +362,7 @@ impl Tracker {
             }
             Matched::Ambiguous => Ok(TrackEvent::Nothing),
             Matched::NoMatch => {
-                if !fully_known(&obs) {
+                if !fully_known(&obs) || one_piece_lifted(self.position.board(), &obs) {
                     return Ok(TrackEvent::Nothing);
                 }
                 let since = *self.mismatch_since.get_or_insert(now);
@@ -644,6 +655,35 @@ mod tests {
             TrackEvent::LostSync
         );
         assert!(!tracker.is_synced());
+    }
+
+    #[test]
+    fn holding_a_piece_does_not_reread_the_board() {
+        let mut tracker = Tracker::new(Side::White, 1, Duration::from_secs(1));
+        let t = Instant::now();
+        let start = Chess::default();
+        let det = detection_for(start.board(), Side::White);
+        assert_eq!(tracker.update(&det, t).unwrap(), TrackEvent::NewGame);
+        for lifted in [Square::G1, Square::E1] {
+            let mut board = start.board().clone();
+            board.discard_piece_at(lifted);
+            let det = detection_for(&board, Side::White);
+            assert_eq!(tracker.update(&det, t).unwrap(), TrackEvent::Nothing);
+            assert_eq!(
+                tracker.update(&det, t + Duration::from_secs(3)).unwrap(),
+                TrackEvent::Nothing
+            );
+            assert!(tracker.is_synced());
+            assert!(tracker.is_my_turn());
+            assert_eq!(tracker.position().board(), start.board());
+        }
+        let after = play(&start, &["g1f3"]);
+        let det = detection_for(after.board(), Side::White);
+        assert!(matches!(
+            tracker.update(&det, t + Duration::from_secs(4)).unwrap(),
+            TrackEvent::Moved(_)
+        ));
+        assert!(!tracker.is_my_turn());
     }
 
     #[test]
