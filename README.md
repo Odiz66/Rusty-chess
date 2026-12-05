@@ -32,8 +32,8 @@ fish_add_path ~/.cargo/bin
 
 3. Switch to the game within 5 seconds and wait until it says `Saved 64 templates`.
 
-Do this again if the game window moves or changes size, or when you switch
-to another game, site or board style.
+If the game window moves or changes size, it finds the board again by itself.
+Do this again only when you switch to another game, site or board style.
 
 ## 3. Play
 
@@ -45,6 +45,8 @@ to another game, site or board style.
 
 2. Start a game. On your turn, corner brackets mark the best move (the square to
    move from and the square to move to), and the number shows who is winning.
+   When the board is out of sight, for example on another workspace, the hints
+   hide until it is back.
 
 ## 4. Hotkeys
 
