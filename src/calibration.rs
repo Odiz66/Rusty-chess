@@ -3,7 +3,7 @@ use crate::config::{
     CaptureConfig, Config, DetectionConfig, EngineConfig, OverlayConfig, Side, config_path,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use image::RgbaImage;
+use image::{GenericImageView, Pixel, RgbaImage};
 use shakmaty::Square;
 use std::io::{self, Write};
 use std::process::Command;
@@ -225,23 +225,22 @@ fn refine(profile: &[u32], start: f64, size: f64) -> (f64, f64) {
     (mean_x - slope * mean_k, slope)
 }
 
-fn band_colour(image: &RgbaImage, x0: f64, y0: f64, sx: f64, sy: f64) -> [f64; 3] {
-    let mut hist = vec![0u32; 4096];
-    let mut sums = vec![[0u64; 4]; 4096];
+fn band_colour<I>(image: &I, x0: f64, y0: f64, sx: f64, sy: f64) -> [f64; 3]
+where
+    I: GenericImageView,
+    I::Pixel: Pixel<Subpixel = u8>,
+{
     let w = image.width() as i64;
     let h = image.height() as i64;
+    let mut samples: Vec<(usize, [u8; 3])> = Vec::with_capacity(144);
     let mut add = |x: f64, y: f64| {
         let (xi, yi) = (x as i64, y as i64);
         if xi < 0 || yi < 0 || xi >= w || yi >= h {
             return;
         }
-        let p = image.get_pixel(xi as u32, yi as u32).0;
+        let p = image.get_pixel(xi as u32, yi as u32).to_rgb().0;
         let bin = ((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4);
-        hist[bin] += 1;
-        for c in 0..3 {
-            sums[bin][c] += p[c] as u64;
-        }
-        sums[bin][3] += 1;
+        samples.push((bin, p));
     };
     for i in 0..12 {
         let t = 0.05 + 0.9 * i as f64 / 11.0;
@@ -252,16 +251,20 @@ fn band_colour(image: &RgbaImage, x0: f64, y0: f64, sx: f64, sy: f64) -> [f64; 3
             add(x0 + (1.0 - d) * sx, y0 + t * sy);
         }
     }
-    let best = (0..4096).max_by_key(|&i| hist[i]).unwrap_or(0);
-    let n = sums[best][3].max(1) as f64;
-    [
-        sums[best][0] as f64 / n,
-        sums[best][1] as f64 / n,
-        sums[best][2] as f64 / n,
-    ]
+    samples.sort_unstable_by_key(|s| s.0);
+    let best = samples
+        .chunk_by(|a, b| a.0 == b.0)
+        .max_by_key(|run| run.len())
+        .unwrap_or(&[]);
+    let n = best.len().max(1) as f64;
+    [0, 1, 2].map(|c| best.iter().map(|s| s.1[c] as f64).sum::<f64>() / n)
 }
 
-fn looks_like_a_board(image: &RgbaImage, x0: f64, y0: f64, sx: f64, sy: f64) -> bool {
+pub fn looks_like_a_board<I>(image: &I, x0: f64, y0: f64, sx: f64, sy: f64) -> bool
+where
+    I: GenericImageView,
+    I::Pixel: Pixel<Subpixel = u8>,
+{
     let colours: Vec<[f64; 3]> = (0..64)
         .map(|i| {
             let (row, col) = (i / 8, i % 8);
