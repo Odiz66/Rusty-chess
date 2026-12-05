@@ -98,18 +98,22 @@ impl Config {
     }
 
     pub fn board_rect(&self) -> Rect {
-        let xs = self.corners.map(|c| c[0]);
-        let ys = self.corners.map(|c| c[1]);
-        let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min).floor() as i32 - 2;
-        let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i32 + 2;
-        let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min).floor() as i32 - 2;
-        let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i32 + 2;
-        Rect {
-            x: min_x,
-            y: min_y,
-            w: (max_x - min_x).max(1) as u32,
-            h: (max_y - min_y).max(1) as u32,
-        }
+        board_rect_of(&self.corners)
+    }
+}
+
+pub fn board_rect_of(corners: &[[f64; 2]; 4]) -> Rect {
+    let xs = corners.map(|c| c[0]);
+    let ys = corners.map(|c| c[1]);
+    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min).floor() as i32 - 2;
+    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i32 + 2;
+    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min).floor() as i32 - 2;
+    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max).ceil() as i32 + 2;
+    Rect {
+        x: min_x,
+        y: min_y,
+        w: (max_x - min_x).max(1) as u32,
+        h: (max_y - min_y).max(1) as u32,
     }
 }
 
@@ -157,7 +161,6 @@ impl Default for DetectionConfig {
 pub struct EngineConfig {
     pub path: String,
     pub think_ms: u64,
-    pub multipv: u32,
     pub threads: u32,
     pub hash_mb: u32,
 }
@@ -167,7 +170,6 @@ impl Default for EngineConfig {
         Self {
             path: "stockfish".to_string(),
             think_ms: 500,
-            multipv: 3,
             threads: 0,
             hash_mb: 0,
         }
