@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub struct Analysis {
     pub id: u64,
-    pub lines: Vec<PvLine>,
-    pub done: bool,
+    pub line: Option<PvLine>,
 }
 
 #[derive(Clone, Debug)]
@@ -121,10 +120,6 @@ impl Engine {
             "setoption name Hash value {}",
             config.effective_hash_mb().max(1)
         ))?;
-        process.send(&format!(
-            "setoption name MultiPV value {}",
-            config.multipv.max(1)
-        ))?;
         process.send("ucinewgame")?;
         process.send("isready")?;
         wait_for(&rx, "readyok", Duration::from_secs(10))
@@ -168,9 +163,8 @@ impl Drop for Engine {
 
 struct Search {
     id: u64,
-    lines: Vec<PvLine>,
+    line: Option<PvLine>,
     stopping: bool,
-    last_emit: Instant,
 }
 
 fn worker(mut process: Process, rx: Receiver<Message>, on_event: impl Fn(EngineEvent)) {
@@ -224,30 +218,17 @@ fn worker(mut process: Process, rx: Receiver<Message>, on_event: impl Fn(EngineE
                     if let Some(s) = search.take()
                         && !s.stopping
                     {
-                        let lines = if best.is_some() { s.lines } else { Vec::new() };
                         on_event(EngineEvent::Analysis(Analysis {
                             id: s.id,
-                            lines,
-                            done: true,
+                            line: best.and(s.line),
                         }));
                     }
                 } else if let Some(info) = parse_info(&line)
                     && let Some(s) = &mut search
                     && !s.stopping
+                    && info.multipv == 1
                 {
-                    let index = info.multipv.saturating_sub(1) as usize;
-                    if s.lines.len() <= index {
-                        s.lines.resize(index + 1, info.clone());
-                    }
-                    s.lines[index] = info;
-                    if s.last_emit.elapsed() > Duration::from_millis(250) {
-                        s.last_emit = Instant::now();
-                        on_event(EngineEvent::Analysis(Analysis {
-                            id: s.id,
-                            lines: s.lines.clone(),
-                            done: false,
-                        }));
-                    }
+                    s.line = Some(info);
                 }
                 if search.is_some() {
                     continue;
@@ -275,9 +256,8 @@ fn worker(mut process: Process, rx: Receiver<Message>, on_event: impl Fn(EngineE
             }
             search = Some(Search {
                 id,
-                lines: Vec::new(),
+                line: None,
                 stopping: false,
-                last_emit: Instant::now(),
             });
         }
     }
