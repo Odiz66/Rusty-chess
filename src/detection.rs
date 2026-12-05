@@ -1,4 +1,4 @@
-use crate::calibration::{Homography, cell_square};
+use crate::calibration::{Homography, cell_square, looks_like_a_board};
 use crate::capture::Frame;
 use crate::config::{DetectionConfig, Side};
 use anyhow::{Context, Result, bail};
@@ -528,6 +528,11 @@ impl Flattener {
 
 pub fn flatten(frame: &Frame, h: &Homography) -> RgbImage {
     Flattener::new(frame, h).flatten(frame)
+}
+
+pub fn board_in_view(flat: &RgbImage) -> bool {
+    let size = FLAT_SQUARE as f64;
+    looks_like_a_board(flat, 0.0, 0.0, size, size)
 }
 
 struct CacheEntry {
@@ -1117,6 +1122,18 @@ mod tests {
         assert_eq!(det.cell(2, 6), Cell::Piece(black));
         assert_eq!(det.cell(4, 4), Cell::Empty);
         assert_eq!(det.cell(3, 2), Cell::Empty);
+    }
+
+    #[test]
+    fn sees_whether_the_board_is_in_view() {
+        let board = synthetic_board(&[(3, 4, [250, 250, 250], 18), (0, 0, [50, 50, 50], 22)]);
+        assert!(board_in_view(&board));
+        let shifted = RgbImage::from_fn(FLAT_SIZE, FLAT_SIZE, |x, y| {
+            *board.get_pixel((x + FLAT_SQUARE / 2) % FLAT_SIZE, y)
+        });
+        assert!(!board_in_view(&shifted));
+        let blank = RgbImage::from_pixel(FLAT_SIZE, FLAT_SIZE, Rgb([30, 30, 30]));
+        assert!(!board_in_view(&blank));
     }
 
     #[test]
