@@ -57,6 +57,10 @@ window. Click it to open the panel. To move it, hold an empty spot of the panel
 (or the folded button) and drag it anywhere; it stays on top and remembers
 where you leave it.
 
+The panel shows whose move it is, the best move and the score, with an eval bar
+next to it: your colour fills it from the bottom, and it rises when you are
+winning, like the bar on chess.com.
+
 | Button | Does |
 |---|---|
 | Stop / Start | stop or start watching the board |
