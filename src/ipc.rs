@@ -12,6 +12,9 @@ pub enum Command {
     Flip,
     Status,
     Quit,
+    Start,
+    Stop,
+    Calibrate,
 }
 
 impl Command {
@@ -22,6 +25,9 @@ impl Command {
             "flip" | "f" => Some(Command::Flip),
             "status" | "s" => Some(Command::Status),
             "quit" | "q" => Some(Command::Quit),
+            "start" => Some(Command::Start),
+            "stop" => Some(Command::Stop),
+            "calibrate" | "c" => Some(Command::Calibrate),
             _ => None,
         }
     }
@@ -33,6 +39,9 @@ impl Command {
             Command::Flip => "flip",
             Command::Status => "status",
             Command::Quit => "quit",
+            Command::Start => "start",
+            Command::Stop => "stop",
+            Command::Calibrate => "calibrate",
         }
     }
 }
@@ -124,6 +133,9 @@ mod tests {
             Command::Flip,
             Command::Status,
             Command::Quit,
+            Command::Start,
+            Command::Stop,
+            Command::Calibrate,
         ] {
             assert_eq!(Command::parse(c.name()), Some(c));
         }
