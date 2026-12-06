@@ -2,7 +2,7 @@ use crate::calibration::Homography;
 use crate::capture::Capturer;
 use crate::config::{Config, Side, config_dir, templates_dir};
 use crate::detection::{Cell, Detection, Detector, FEATURE_BOARD, Flattener};
-use crate::engine::{Analysis, Engine, EngineEvent};
+use crate::engine::{Analysis, Engine, EngineEvent, Score};
 use crate::ipc::Command;
 use crate::overlay::{OverlayMsg, Scene};
 use crate::panel::{Health, PanelAction, PanelStatus, Setting, memory_label, seconds_label};
@@ -445,6 +445,7 @@ struct Session {
     last_search: Option<Instant>,
     search_error_shown: bool,
     relearn_allowed: bool,
+    last_score: Option<Score>,
     watching: bool,
     events: mpsc::Sender<Event>,
     calibrate_at: Option<Instant>,
@@ -509,6 +510,7 @@ impl Session {
             last_search: None,
             search_error_shown: false,
             relearn_allowed: true,
+            last_score: None,
             watching: true,
             events,
             calibrate_at: None,
@@ -821,6 +823,7 @@ impl Session {
             watching: self.watching,
             hints: self.visible,
             label: line.map(|l| l.score.label()),
+            eval: self.last_score.map(Score::win_fraction),
             best: line.map(|l| {
                 format!(
                     "{} (depth {})",
@@ -864,10 +867,12 @@ impl Session {
                 println!("Move: {}", names.join(" "));
             }
             TrackEvent::NewGame => {
+                self.last_score = None;
                 println!("New game, you play {}", self.tracker.side().name());
                 self.engine.new_game();
             }
             TrackEvent::SideChanged(side) => {
+                self.last_score = None;
                 println!("New game, you play {}", side.name());
                 self.engine.new_game();
                 self.save_side(side);
@@ -924,6 +929,7 @@ impl Session {
                 "resyncing from the board".to_string()
             }
             Command::Flip => {
+                self.last_score = None;
                 self.tracker.flip();
                 let side = self.tracker.side();
                 self.save_side(side);
@@ -1009,6 +1015,7 @@ impl Session {
                 line.score.label(),
                 line.depth
             );
+            self.last_score = Some(line.score);
             self.latest = Some(analysis);
         }
         self.publish();
