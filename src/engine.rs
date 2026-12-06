@@ -1,15 +1,45 @@
 use crate::config::EngineConfig;
 use anyhow::{Context, Result, anyhow, bail};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    Hint,
+    Eval,
+    Threat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Request {
+    pub id: u64,
+    pub purpose: Purpose,
+    pub position: String,
+    pub think_ms: u64,
+    pub lines: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub depth: u32,
+    pub seldepth: u32,
+    pub nodes: u64,
+    pub nps: u64,
+    pub hashfull: u32,
+    pub wdl: Option<[u32; 3]>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Analysis {
     pub id: u64,
+    pub purpose: Purpose,
     pub line: Option<PvLine>,
+    pub lines: Vec<PvLine>,
+    pub stats: Stats,
 }
 
 #[derive(Clone, Debug)]
@@ -19,11 +49,7 @@ pub enum EngineEvent {
 }
 
 enum Message {
-    Analyze {
-        id: u64,
-        position: String,
-        think_ms: u64,
-    },
+    Plan(Vec<Request>),
     Stop,
     NewGame,
     Line(String),
@@ -120,14 +146,11 @@ impl Engine {
             "setoption name Hash value {}",
             config.effective_hash_mb().max(1)
         ))?;
+        process.send("setoption name UCI_ShowWDL value true")?;
         let level = strength(config.elo);
-        process.send(&format!("setoption name MultiPV value {}", level.multipv))?;
-        match level.uci_elo {
-            Some(elo) => {
-                process.send("setoption name UCI_LimitStrength value true")?;
-                process.send(&format!("setoption name UCI_Elo value {elo}"))?;
-            }
-            None => process.send("setoption name UCI_LimitStrength value false")?,
+        process.send("setoption name UCI_LimitStrength value false")?;
+        if let Some(elo) = level.uci_elo {
+            process.send(&format!("setoption name UCI_Elo value {elo}"))?;
         }
         process.send("ucinewgame")?;
         process.send("isready")?;
@@ -135,21 +158,15 @@ impl Engine {
             .context("Stockfish did not become ready")?;
         let worker = thread::Builder::new()
             .name("stockfish".into())
-            .spawn(move || worker(process, rx, on_event, level.temperature))?;
+            .spawn(move || worker(process, rx, on_event, level))?;
         Ok(Engine {
             tx,
             worker: Some(worker),
         })
     }
 
-    pub fn analyze(&self, id: u64, position: String, think_ms: u64) {
-        self.tx
-            .send(Message::Analyze {
-                id,
-                position,
-                think_ms,
-            })
-            .ok();
+    pub fn plan(&self, requests: Vec<Request>) {
+        self.tx.send(Message::Plan(requests)).ok();
     }
 
     pub fn stop(&self) {
@@ -172,8 +189,27 @@ impl Drop for Engine {
 
 struct Search {
     id: u64,
-    lines: Vec<PvLine>,
+    purpose: Purpose,
+    lines: Vec<Option<PvLine>>,
+    stats: Stats,
     stopping: bool,
+}
+
+impl Stats {
+    fn merge(&mut self, info: InfoStats) {
+        self.nodes = self.nodes.max(info.stats.nodes);
+        if info.stats.nps > 0 {
+            self.nps = info.stats.nps;
+        }
+        self.hashfull = info.stats.hashfull;
+        if info.multipv == 1 && !info.bound {
+            self.depth = info.stats.depth;
+            self.seldepth = info.stats.seldepth;
+            if info.stats.wdl.is_some() {
+                self.wdl = info.stats.wdl;
+            }
+        }
+    }
 }
 
 const STOCKFISH_MIN_ELO: u32 = 1320;
@@ -274,15 +310,17 @@ fn worker(
     mut process: Process,
     rx: Receiver<Message>,
     on_event: impl Fn(EngineEvent),
-    temperature: Option<f64>,
+    level: Strength,
 ) {
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
         | 1;
     let mut search: Option<Search> = None;
-    let mut queued: Option<(u64, String, u64)> = None;
+    let mut queue: VecDeque<Request> = VecDeque::new();
     let mut new_game = false;
+    let mut multipv_set = 0;
+    let mut limited_set = false;
     let fail = |e: &dyn std::fmt::Display| on_event(EngineEvent::Failed(format!("Stockfish: {e}")));
     loop {
         let message = match rx.recv_timeout(Duration::from_millis(500)) {
@@ -291,12 +329,8 @@ fn worker(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         match message {
-            Message::Analyze {
-                id,
-                position,
-                think_ms,
-            } => {
-                queued = Some((id, position, think_ms));
+            Message::Plan(requests) => {
+                queue = requests.into();
                 if let Some(s) = &mut search {
                     if !s.stopping {
                         s.stopping = true;
@@ -309,7 +343,7 @@ fn worker(
                 }
             }
             Message::Stop => {
-                queued = None;
+                queue.clear();
                 if let Some(s) = &mut search
                     && !s.stopping
                 {
@@ -330,20 +364,33 @@ fn worker(
                     if let Some(s) = search.take()
                         && !s.stopping
                     {
+                        let lines: Vec<PvLine> = s.lines.into_iter().flatten().collect();
+                        let temperature = match s.purpose {
+                            Purpose::Hint => level.temperature,
+                            _ => None,
+                        };
+                        let line = choose_line(&lines, best.as_deref(), temperature, &mut seed);
                         on_event(EngineEvent::Analysis(Analysis {
                             id: s.id,
-                            line: choose_line(&s.lines, best.as_deref(), temperature, &mut seed),
+                            purpose: s.purpose,
+                            line,
+                            lines,
+                            stats: s.stats,
                         }));
                     }
-                } else if let Some(info) = parse_info(&line)
-                    && let Some(s) = &mut search
+                } else if let Some(s) = &mut search
                     && !s.stopping
                 {
-                    let index = info.multipv.saturating_sub(1) as usize;
-                    if s.lines.len() <= index {
-                        s.lines.resize(index + 1, info.clone());
+                    if let Some(info) = parse_stats(&line) {
+                        s.stats.merge(info);
                     }
-                    s.lines[index] = info;
+                    if let Some(info) = parse_info(&line) {
+                        let index = info.multipv.saturating_sub(1) as usize;
+                        if s.lines.len() <= index {
+                            s.lines.resize(index + 1, None);
+                        }
+                        s.lines[index] = Some(info);
+                    }
                 }
                 if search.is_some() {
                     continue;
@@ -356,22 +403,38 @@ fn worker(
             Message::Quit => break,
         }
         if search.is_none()
-            && let Some((id, position, think_ms)) = queued.take()
+            && let Some(request) = queue.pop_front()
         {
+            let limited = request.purpose == Purpose::Hint && level.uci_elo.is_some();
+            let multipv = match request.purpose {
+                Purpose::Hint => request.lines.max(level.multipv),
+                _ => request.lines,
+            }
+            .max(1);
             let mut commands = Vec::new();
             if new_game {
                 new_game = false;
                 commands.push("ucinewgame".to_string());
             }
-            commands.push(position);
-            commands.push(format!("go movetime {}", think_ms.max(10)));
+            if multipv != multipv_set {
+                multipv_set = multipv;
+                commands.push(format!("setoption name MultiPV value {multipv}"));
+            }
+            if limited != limited_set {
+                limited_set = limited;
+                commands.push(format!("setoption name UCI_LimitStrength value {limited}"));
+            }
+            commands.push(request.position);
+            commands.push(format!("go movetime {}", request.think_ms.max(10)));
             if let Err(e) = commands.iter().try_for_each(|c| process.send(c)) {
                 fail(&e);
                 break;
             }
             search = Some(Search {
-                id,
+                id: request.id,
+                purpose: request.purpose,
                 lines: Vec::new(),
+                stats: Stats::default(),
                 stopping: false,
             });
         }
@@ -460,6 +523,48 @@ pub fn parse_info(line: &str) -> Option<PvLine> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InfoStats {
+    pub stats: Stats,
+    pub multipv: u32,
+    pub bound: bool,
+}
+
+pub fn parse_stats(line: &str) -> Option<InfoStats> {
+    let mut tokens = line.split_whitespace();
+    if tokens.next()? != "info" {
+        return None;
+    }
+    let mut info = InfoStats {
+        stats: Stats::default(),
+        multipv: 1,
+        bound: false,
+    };
+    let mut nodes = false;
+    while let Some(token) = tokens.next() {
+        let stats = &mut info.stats;
+        match token {
+            "string" | "pv" => break,
+            "depth" => stats.depth = tokens.next()?.parse().ok()?,
+            "seldepth" => stats.seldepth = tokens.next()?.parse().ok()?,
+            "multipv" => info.multipv = tokens.next()?.parse().ok()?,
+            "nodes" => {
+                stats.nodes = tokens.next()?.parse().ok()?;
+                nodes = true;
+            }
+            "nps" => stats.nps = tokens.next()?.parse().ok()?,
+            "hashfull" => stats.hashfull = tokens.next()?.parse().ok()?,
+            "wdl" => {
+                let mut next = || tokens.next()?.parse::<u32>().ok();
+                stats.wdl = Some([next()?, next()?, next()?]);
+            }
+            "lowerbound" | "upperbound" => info.bound = true,
+            _ => {}
+        }
+    }
+    nodes.then_some(info)
+}
+
 pub fn parse_bestmove(line: &str) -> Option<Option<String>> {
     let mut tokens = line.split_whitespace();
     if tokens.next()? != "bestmove" {
@@ -521,6 +626,30 @@ mod tests {
             parse_info("info depth 12 multipv 1 score cp 900 wdl 1000 0 0 pv b7b8q a2a1q").unwrap();
         assert_eq!(info.moves[0], "b7b8q");
         assert_eq!(info.score, Score::Cp(900));
+    }
+
+    #[test]
+    fn parses_search_stats() {
+        let info = parse_stats("info depth 14 seldepth 19 multipv 1 score cp -36 wdl 1 952 47 nodes 134189 nps 444334 hashfull 49 tbhits 0 time 302 pv g8f6 f3e5").unwrap();
+        assert_eq!(info.multipv, 1);
+        assert!(!info.bound);
+        assert_eq!(info.stats.depth, 14);
+        assert_eq!(info.stats.seldepth, 19);
+        assert_eq!(info.stats.nodes, 134189);
+        assert_eq!(info.stats.nps, 444334);
+        assert_eq!(info.stats.hashfull, 49);
+        assert_eq!(info.stats.wdl, Some([1, 952, 47]));
+        let bound = parse_stats("info depth 15 seldepth 20 multipv 1 score cp -30 wdl 2 950 48 upperbound nodes 200000 nps 450000 hashfull 60 pv g8f6").unwrap();
+        assert!(bound.bound);
+        let mut stats = Stats::default();
+        stats.merge(info);
+        stats.merge(bound);
+        assert_eq!(stats.depth, 14);
+        assert_eq!(stats.wdl, Some([1, 952, 47]));
+        assert_eq!(stats.nodes, 200000);
+        assert_eq!(stats.hashfull, 60);
+        assert!(parse_stats("info string NNUE evaluation using nn.nnue").is_none());
+        assert!(parse_stats("info depth 20 currmove e2e4 currmovenumber 1").is_none());
     }
 
     #[test]
