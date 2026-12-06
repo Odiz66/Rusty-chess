@@ -5,6 +5,7 @@ use crate::detection::{Cell, Detection, Detector, FEATURE_BOARD, Flattener};
 use crate::engine::{Analysis, Engine, EngineEvent};
 use crate::ipc::Command;
 use crate::overlay::{OverlayMsg, Scene};
+use crate::panel::{Health, PanelAction, PanelStatus, Setting, memory_label, seconds_label};
 use crate::tracking::{TrackEvent, Tracker, equals_board, observation, rotated};
 use crate::{calibration, detection, ipc, overlay};
 use anyhow::{Context, Result, anyhow};
@@ -321,7 +322,7 @@ fn read_terminal_commands(tx: mpsc::Sender<Event>) {
     });
 }
 
-pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool) -> Result<()> {
+pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool, no_panel: bool) -> Result<()> {
     let config = Config::load()?;
     let started = format!(
         "started, Stockfish {} threads, {} MB",
@@ -351,6 +352,16 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool) -> Result<()> {
     }
     let (overlay_tx, overlay_rx) = overlay_channel::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
+    let panel_tx = tx.clone();
+    let on_panel: Option<Box<dyn Fn(PanelAction)>> = (config.panel.show && !no_panel).then(|| {
+        Box::new(move |action: PanelAction| {
+            let event = match action {
+                PanelAction::Command(command) => Event::Command(command, None),
+                PanelAction::Setting(setting) => Event::Setting(setting),
+            };
+            panel_tx.send(event).ok();
+        }) as Box<dyn Fn(PanelAction)>
+    });
     let session_config = config.clone();
     let quit_tx = tx.clone();
     let worker = thread::Builder::new()
@@ -380,7 +391,7 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool) -> Result<()> {
         .recv()
         .map_err(|_| anyhow!("the session stopped during startup"))??;
     announce(&started);
-    let overlay_result = overlay::run(&config, overlay_rx);
+    let overlay_result = overlay::run(&config, overlay_rx, on_panel);
     quit_tx.send(Event::Command(Command::Quit, None)).ok();
     let session_result = worker
         .join()
@@ -391,7 +402,12 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool) -> Result<()> {
 enum Event {
     Engine(EngineEvent),
     Command(Command, Option<mpsc::Sender<String>>),
+    Setting(Setting),
 }
+
+const CALIBRATE_DELAY: Duration = Duration::from_millis(400);
+
+const NOTICE_FOR: Duration = Duration::from_secs(8);
 
 const MASK_LINGER: Duration = Duration::from_millis(1500);
 
@@ -429,6 +445,11 @@ struct Session {
     last_search: Option<Instant>,
     search_error_shown: bool,
     relearn_allowed: bool,
+    watching: bool,
+    events: mpsc::Sender<Event>,
+    calibrate_at: Option<Instant>,
+    notice: Option<(String, Instant)>,
+    status_sent: Option<PanelStatus>,
     overlay: Option<overlay_channel::Sender<OverlayMsg>>,
     scene: Option<Scene>,
     shown: Vec<ShownMarks>,
@@ -462,6 +483,7 @@ impl Session {
         overlay: Option<overlay_channel::Sender<OverlayMsg>>,
     ) -> Result<Session> {
         let capturer = make_capturer(&config, image.as_deref())?;
+        let events = tx.clone();
         let engine = Engine::start(&config.engine, move |e| {
             tx.send(Event::Engine(e)).ok();
         })?;
@@ -487,6 +509,11 @@ impl Session {
             last_search: None,
             search_error_shown: false,
             relearn_allowed: true,
+            watching: true,
+            events,
+            calibrate_at: None,
+            notice: None,
+            status_sent: None,
             overlay,
             scene: None,
             shown: Vec::new(),
@@ -498,6 +525,15 @@ impl Session {
 
     fn tick(&mut self) -> Result<()> {
         self.expire_mask();
+        self.expire_notice();
+        if !self.watching {
+            self.publish_status();
+            return Ok(());
+        }
+        if self.calibrate_at.is_some_and(|t| Instant::now() >= t) {
+            self.calibrate_now();
+            return Ok(());
+        }
         let frame = match self.capturer.capture(self.config.board_rect()) {
             Ok(frame) => {
                 self.capture_errors = 0;
@@ -622,12 +658,16 @@ impl Session {
         if shift < 3.0 || !(0.4..=2.5).contains(&ratio) {
             return;
         }
-        let Some(homography) = calibration::validate_quad(&corners)
-            .ok()
-            .and_then(|()| Homography::unit_square_to(&corners))
-        else {
-            return;
-        };
+        if self.move_board(corners).is_ok() {
+            let rounded = corners.map(|c| [c[0].round(), c[1].round()]);
+            println!("The board moved; following it to {rounded:?}.");
+        }
+    }
+
+    fn move_board(&mut self, corners: [[f64; 2]; 4]) -> Result<()> {
+        calibration::validate_quad(&corners)?;
+        let homography = Homography::unit_square_to(&corners)
+            .ok_or_else(|| anyhow!("the board corners do not form a valid board shape"))?;
         self.config.corners = corners;
         self.homography = homography;
         self.flattener = None;
@@ -641,10 +681,151 @@ impl Session {
             }
             Err(e) => eprintln!("warning: could not save the new board position: {e:#}"),
         }
-        let rounded = corners.map(|c| [c[0].round(), c[1].round()]);
-        println!("The board moved; following it to {rounded:?}.");
         if let Some(overlay) = &self.overlay {
             overlay.send(OverlayMsg::Board(corners)).ok();
+        }
+        Ok(())
+    }
+
+    fn calibrate_now(&mut self) {
+        self.calibrate_at = None;
+        let corners = match self.capturer.capture_screen() {
+            Ok(screen) => calibration::find_board(&screen),
+            Err(e) => {
+                println!("Calibrating failed: {e:#}");
+                self.set_notice("Calibrating failed: no screenshot");
+                self.publish();
+                return;
+            }
+        };
+        let Some(corners) = corners else {
+            self.set_notice("Could not find the board on screen");
+            self.publish();
+            return;
+        };
+        if let Err(e) = self.move_board(corners) {
+            println!("Calibrating failed: {e:#}");
+            self.set_notice("Could not use the board that was found");
+            self.publish();
+            return;
+        }
+        let learned = self
+            .capturer
+            .capture(self.config.board_rect())
+            .map(|frame| Flattener::new(&frame, &self.homography).flatten(&frame))
+            .and_then(|flat| self.learn_again(&flat));
+        match learned {
+            Ok(()) => self.set_notice("Calibrated: board found, pieces learned"),
+            Err(e) => {
+                println!("Found the board, but could not learn the pieces: {e:#}");
+                self.set_notice("Board found; show the start position to learn pieces");
+            }
+        }
+        self.tracker.request_resync();
+        self.publish();
+    }
+
+    fn set_notice(&mut self, text: &str) {
+        println!("{text}");
+        self.notice = Some((text.to_string(), Instant::now()));
+    }
+
+    fn expire_notice(&mut self) {
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= NOTICE_FOR)
+        {
+            self.notice = None;
+        }
+    }
+
+    fn setting(&mut self, setting: Setting) {
+        let restart = matches!(setting, Setting::Threads(_) | Setting::HashMb(_));
+        match setting {
+            Setting::ThinkMs(ms) => self.config.engine.think_ms = ms,
+            Setting::Threads(n) => self.config.engine.threads = n,
+            Setting::HashMb(mb) => self.config.engine.hash_mb = mb,
+            Setting::Color(color) => self.config.overlay.color = color,
+            Setting::Corner(corner) => self.config.panel.corner = corner,
+            Setting::Badge(badge) => self.config.overlay.badge = badge,
+            Setting::StartFolded(folded) => self.config.panel.start_folded = folded,
+        }
+        match Config::load() {
+            Ok(mut stored) => {
+                stored.engine = self.config.engine.clone();
+                stored.overlay = self.config.overlay.clone();
+                stored.panel = self.config.panel.clone();
+                if let Err(e) = stored.save() {
+                    eprintln!("warning: could not save the settings: {e:#}");
+                }
+            }
+            Err(e) => eprintln!("warning: could not save the settings: {e:#}"),
+        }
+        if restart {
+            let tx = self.events.clone();
+            match Engine::start(&self.config.engine, move |e| {
+                tx.send(Event::Engine(e)).ok();
+            }) {
+                Ok(engine) => {
+                    self.engine = engine;
+                    self.position_changed();
+                }
+                Err(e) => eprintln!("warning: could not restart Stockfish: {e:#}"),
+            }
+        }
+        self.publish();
+    }
+
+    fn status(&self) -> PanelStatus {
+        let (health, state) = if !self.watching {
+            (Health::Off, "Stopped")
+        } else if self.calibrate_at.is_some() {
+            (Health::Busy, "Calibrating")
+        } else if self.lost {
+            (Health::Bad, "Lost sync")
+        } else if self.board_hidden {
+            (Health::Busy, "Looking for the board")
+        } else if self.tracker.is_synced() {
+            (Health::Good, "Watching · in sync")
+        } else {
+            (Health::Busy, "Waiting for the board")
+        };
+        let line = self.latest.as_ref().and_then(|a| a.line.as_ref());
+        let c = &self.config.corners;
+        let engine = &self.config.engine;
+        PanelStatus {
+            health,
+            state: state.to_string(),
+            side: self.tracker.side(),
+            my_turn: self.tracker.is_my_turn(),
+            watching: self.watching,
+            hints: self.visible,
+            label: line.map(|l| l.score.label()),
+            best: line.map(|l| {
+                format!(
+                    "{} (depth {})",
+                    san_line(self.tracker.position(), &l.moves, 1),
+                    l.depth
+                )
+            }),
+            board: Some((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1]).round() as u32),
+            engine: format!(
+                "{} threads · {} · {}",
+                engine.effective_threads(),
+                memory_label(engine.effective_hash_mb()),
+                seconds_label(engine.think_ms)
+            ),
+            notice: self.notice.as_ref().map(|(text, _)| text.clone()),
+        }
+    }
+
+    fn publish_status(&mut self) {
+        let Some(overlay) = &self.overlay else { return };
+        let status = self.status();
+        if self.status_sent.as_ref() != Some(&status) {
+            overlay.send(OverlayMsg::Status(status.clone())).ok();
+            self.status_sent = Some(status);
         }
     }
 
@@ -737,7 +918,11 @@ impl Session {
                 "{} | you play {} | {} | hints {}",
                 self.tracker.fen(),
                 self.tracker.side().name(),
-                if self.lost {
+                if !self.watching {
+                    "stopped"
+                } else if self.calibrate_at.is_some() {
+                    "calibrating"
+                } else if self.lost {
                     "LOST SYNC"
                 } else if self.board_hidden {
                     "looking for the board"
@@ -748,6 +933,31 @@ impl Session {
                 },
                 if self.visible { "shown" } else { "hidden" }
             ),
+            Command::Start => {
+                if !self.watching {
+                    self.watching = true;
+                    self.tracker.request_resync();
+                    self.relearn_allowed = true;
+                    self.publish();
+                }
+                "watching the board".to_string()
+            }
+            Command::Stop => {
+                self.watching = false;
+                self.calibrate_at = None;
+                self.analysis_id += 1;
+                self.latest = None;
+                self.engine.stop();
+                self.publish();
+                "stopped watching; press Start or SUPER + 6 to watch again".to_string()
+            }
+            Command::Calibrate => {
+                self.watching = true;
+                self.calibrate_at = Some(Instant::now() + CALIBRATE_DELAY);
+                self.notice = None;
+                self.publish();
+                "calibrating: finding the board and learning the pieces".to_string()
+            }
             Command::Quit => return (false, "stopping".to_string()),
         };
         (true, reply)
@@ -787,7 +997,8 @@ impl Session {
 
     fn scene(&self) -> Scene {
         let mut scene = Scene::empty(self.tracker.side());
-        scene.visible = self.visible && !self.board_hidden;
+        scene.visible =
+            self.visible && !self.board_hidden && self.watching && self.calibrate_at.is_none();
         scene.lost_sync = self.lost;
         if !self.lost
             && self.tracker.is_my_turn()
@@ -804,6 +1015,7 @@ impl Session {
     }
 
     fn publish(&mut self) {
+        self.publish_status();
         let scene = self.scene();
         if self.scene.as_ref() == Some(&scene) {
             return;
@@ -889,6 +1101,7 @@ fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
         match rx.recv_timeout(wait) {
             Ok(Event::Engine(EngineEvent::Analysis(a))) => session.analysis(a),
             Ok(Event::Engine(EngineEvent::Failed(message))) => return Err(anyhow!(message)),
+            Ok(Event::Setting(setting)) => session.setting(setting),
             Ok(Event::Command(command, reply)) => {
                 let (keep_going, text) = session.command(command);
                 match reply {
