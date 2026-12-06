@@ -28,6 +28,14 @@ const APPROXIMATE_BELOW: u32 = 1320;
 
 const WIDTH: f32 = 360.0;
 
+const BAR_W: f32 = 14.0;
+
+const BAR_LIGHT: [u8; 3] = [250, 250, 250];
+
+const BAR_DARK: [u8; 3] = [64, 61, 57];
+
+const BAR_SETTLED: f32 = 0.002;
+
 pub const HOME_POSITION: [i32; 2] = [10, 10];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +245,7 @@ pub struct PanelStatus {
     pub watching: bool,
     pub hints: bool,
     pub label: Option<String>,
+    pub eval: Option<f32>,
     pub best: Option<String>,
     pub board: Option<u32>,
     pub engine: String,
@@ -253,6 +262,7 @@ impl PanelStatus {
             watching: true,
             hints: true,
             label: None,
+            eval: None,
             best: None,
             board: None,
             engine: String::new(),
@@ -947,6 +957,7 @@ pub struct Panel {
     pressed: Option<Target>,
     slider: Option<Area>,
     sliding: Option<u32>,
+    shown_eval: f32,
 }
 
 impl Panel {
@@ -968,7 +979,26 @@ impl Panel {
             pressed: None,
             slider: None,
             sliding: None,
+            shown_eval: 0.5,
         }
+    }
+
+    fn target_eval(&self) -> f32 {
+        self.status.eval.unwrap_or(0.5).clamp(0.0, 1.0)
+    }
+
+    pub fn animating(&self) -> bool {
+        (self.shown_eval - self.target_eval()).abs() > BAR_SETTLED
+    }
+
+    pub fn animate(&mut self) -> bool {
+        let target = self.target_eval();
+        self.shown_eval += (target - self.shown_eval) * 0.22;
+        if (self.shown_eval - target).abs() <= BAR_SETTLED {
+            self.shown_eval = target;
+            return false;
+        }
+        true
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -1192,7 +1222,28 @@ impl Panel {
             Icon::Up,
             Target::Fold,
         );
-        let card = Area::new(16.0, 62.0, w - 32.0, 92.0);
+        let card = Area::new(16.0, 62.0, w - 32.0 - BAR_W - 8.0, 92.0);
+        let bar = Area::new(w - 16.0 - BAR_W, 62.0, BAR_W, 92.0);
+        let (mine, theirs) = match self.status.side {
+            Side::White => (BAR_LIGHT, BAR_DARK),
+            Side::Black => (BAR_DARK, BAR_LIGHT),
+        };
+        let filled = bar.h * self.shown_eval.clamp(0.0, 1.0);
+        ui.fill(bar, 5.0, theirs);
+        if filled > 0.5 {
+            ui.fill(
+                Area::new(bar.x, bar.y + bar.h - filled, bar.w, filled),
+                5.0,
+                mine,
+            );
+        }
+        let middle = bar.y + bar.h / 2.0;
+        ui.line(
+            &[(bar.x + 2.0, middle), (bar.x + bar.w - 2.0, middle)],
+            mix(BAR_LIGHT, BAR_DARK, 0.5),
+            1.0,
+        );
+        ui.frame(bar, 5.0, c.line, 1.0);
         ui.fill(card, 14.0, c.card);
         ui.circle(34.0, 83.0, 6.0, self.health_color(&c));
         ui.text(
@@ -1202,7 +1253,11 @@ impl Panel {
             Style::new(15.0, true, c.text),
         );
         let shows_score = self.status.label.is_some() && self.status.my_turn;
-        let max_line = if shows_score { w - 140.0 } else { w - 64.0 };
+        let max_line = if shows_score {
+            card.w - 116.0
+        } else {
+            card.w - 32.0
+        };
         let small = Style::new(13.0, false, c.dim);
         if let Some(notice) = &self.status.notice {
             let style = Style::new(13.0, false, c.accent);
@@ -1244,7 +1299,7 @@ impl Panel {
         {
             ui.text(
                 label,
-                w - 32.0,
+                card.x + card.w - 16.0,
                 124.0,
                 Style::new(30.0, true, c.text).align(Align::Right),
             );
@@ -1839,6 +1894,25 @@ mod tests {
         assert_eq!(defaults.highlight, mono.highlight);
         assert_eq!(defaults.text, mono.text);
         assert_eq!(crate::config::OverlayConfig::default().color, mono.hints);
+    }
+
+    #[test]
+    fn eval_bar_slides_to_the_new_score() {
+        let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
+        assert!(!panel.animating());
+        let mut status = PanelStatus::starting(Side::White);
+        status.eval = Some(0.9);
+        panel.set_status(status);
+        assert!(panel.animating());
+        let mut frames = 0;
+        while panel.animate() {
+            frames += 1;
+            assert!(frames < 100);
+        }
+        assert_eq!(panel.shown_eval, 0.9);
+        assert!(frames > 5);
+        panel.view = View::Open;
+        assert!(panel.render(1.0).is_some());
     }
 
     #[test]
