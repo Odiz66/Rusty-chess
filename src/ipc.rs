@@ -16,7 +16,6 @@ pub enum Command {
     Stop,
     Calibrate,
     CopyFen,
-    Threat,
 }
 
 impl Command {
@@ -31,7 +30,6 @@ impl Command {
             "stop" => Some(Command::Stop),
             "calibrate" | "c" => Some(Command::Calibrate),
             "copy-fen" | "fen" => Some(Command::CopyFen),
-            "threat" => Some(Command::Threat),
             _ => None,
         }
     }
@@ -47,7 +45,6 @@ impl Command {
             Command::Stop => "stop",
             Command::Calibrate => "calibrate",
             Command::CopyFen => "copy-fen",
-            Command::Threat => "threat",
         }
     }
 }
@@ -143,7 +140,6 @@ mod tests {
             Command::Stop,
             Command::Calibrate,
             Command::CopyFen,
-            Command::Threat,
         ] {
             assert_eq!(Command::parse(c.name()), Some(c));
         }
