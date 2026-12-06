@@ -6,7 +6,8 @@ use anyhow::{Context, Result, anyhow};
 use shakmaty::Square;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
-use smithay_client_toolkit::reexports::calloop::EventLoop;
+use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
+use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
 use smithay_client_toolkit::reexports::calloop::channel::{Channel, Event as ChannelEvent};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
@@ -29,6 +30,7 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use std::fs;
+use std::time::{Duration, Instant};
 use std::path::PathBuf;
 use std::process::Command;
 use tiny_skia::{
@@ -487,6 +489,9 @@ struct OverlayApp {
     drag: Option<PanelDrag>,
     relative: RelativePointerState,
     relative_pointer: Option<ZwpRelativePointerV1>,
+    loop_handle: Option<LoopHandle<'static, OverlayApp>>,
+    last_move: Instant,
+    flush_scheduled: bool,
 }
 
 impl OverlayApp {
@@ -710,6 +715,38 @@ impl OverlayApp {
         self.apply_place();
     }
 
+    fn flush_drag(&mut self, screen: (f64, f64)) {
+        let Some(drag) = &mut self.drag else { return };
+        if !drag.pending {
+            return;
+        }
+        drag.pending = false;
+        let (left, top) = (drag.left + drag.total.0, drag.top + drag.total.1);
+        self.last_move = Instant::now();
+        self.move_panel(left, top, screen);
+    }
+
+    fn schedule_flush(&mut self, delay: Duration) {
+        if self.flush_scheduled {
+            return;
+        }
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        let timer = Timer::from_duration(delay);
+        if handle
+            .insert_source(timer, |_, _, app: &mut OverlayApp| {
+                app.flush_scheduled = false;
+                let screen = app.screen_size();
+                app.flush_drag(screen);
+                TimeoutAction::Drop
+            })
+            .is_ok()
+        {
+            self.flush_scheduled = true;
+        }
+    }
+
     fn set_cursor(&mut self, force: bool) {
         let Some(device) = &self.cursor else { return };
         let over = self
@@ -752,6 +789,8 @@ const BTN_LEFT: u32 = 0x110;
 
 const DRAG_START: f64 = 4.0;
 
+const MOVE_EVERY: Duration = Duration::from_millis(8);
+
 struct PanelDrag {
     grab: (f64, f64),
     left: f64,
@@ -759,6 +798,7 @@ struct PanelDrag {
     total: (f64, f64),
     moved: bool,
     live: bool,
+    pending: bool,
 }
 
 fn panel_anchor(settings: &PanelSettings) -> (Anchor, [i32; 4]) {
@@ -788,6 +828,7 @@ struct PanelHost {
     size: (u32, u32),
     scale: i32,
     configured: bool,
+    configured_size: (u32, u32),
     on_action: Box<dyn Fn(PanelAction)>,
 }
 
@@ -909,22 +950,31 @@ impl LayerShellHandler for OverlayApp {
         _: u32,
     ) {
         if self.panel_layer_is(layer.wl_surface()) {
-            if let Some(host) = &mut self.panel {
+            let redraw = self.panel.as_mut().is_some_and(|host| {
+                let changed = !host.configured || host.configured_size != configure.new_size;
                 host.configured = true;
+                host.configured_size = configure.new_size;
+                changed
+            });
+            if redraw {
+                self.draw_panel();
             }
-            self.draw_panel();
             return;
         }
         if !self.is_current(layer) {
             return;
         }
         let (w, h) = configure.new_size;
-        self.size = (
+        let size = (
             if w == 0 { self.rect.w } else { w },
             if h == 0 { self.rect.h } else { h },
         );
+        let changed = !self.configured || size != self.size;
+        self.size = size;
         self.configured = true;
-        self.draw();
+        if changed {
+            self.draw();
+        }
     }
 }
 
@@ -1035,6 +1085,7 @@ impl PointerHandler for OverlayApp {
                                 total: (0.0, 0.0),
                                 moved: false,
                                 live: self.relative_pointer.is_some(),
+                                pending: false,
                             });
                         }
                         Press::Slider => redraw = true,
@@ -1042,6 +1093,7 @@ impl PointerHandler for OverlayApp {
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    self.flush_drag(screen);
                     let drag = self.drag.take();
                     if let Some(d) = &drag
                         && d.moved
@@ -1100,9 +1152,16 @@ impl RelativePointerHandler for OverlayApp {
         }
         let first = !drag.moved;
         drag.moved = true;
-        let (left, top) = (drag.left + drag.total.0, drag.top + drag.total.1);
-        self.move_panel(left, top, screen);
-        self.set_cursor(first);
+        drag.pending = true;
+        let since = self.last_move.elapsed();
+        if since >= MOVE_EVERY {
+            self.flush_drag(screen);
+        } else {
+            self.schedule_flush(MOVE_EVERY - since);
+        }
+        if first {
+            self.set_cursor(true);
+        }
     }
 }
 
@@ -1151,6 +1210,7 @@ pub fn run(
         size: (0, 0),
         scale: 1,
         configured: false,
+        configured_size: (0, 0),
         on_action,
     });
     let mut app = OverlayApp {
@@ -1186,6 +1246,9 @@ pub fn run(
         drag: None,
         relative: RelativePointerState::bind(&globals, &qh),
         relative_pointer: None,
+        loop_handle: None,
+        last_move: Instant::now(),
+        flush_scheduled: false,
     };
     event_queue
         .roundtrip(&mut app)
@@ -1199,8 +1262,9 @@ pub fn run(
     }
     app.place_panel();
 
-    let mut event_loop: EventLoop<OverlayApp> =
+    let mut event_loop: EventLoop<'static, OverlayApp> =
         EventLoop::try_new().context("creating the overlay event loop")?;
+    app.loop_handle = Some(event_loop.handle());
     WaylandSource::new(conn.clone(), event_queue)
         .insert(event_loop.handle())
         .map_err(|e| anyhow!("watching the Wayland connection: {e}"))?;
