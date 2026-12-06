@@ -1,5 +1,6 @@
 use crate::calibration::{Homography, square_cell};
-use crate::config::{Config, LabelPosition, OverlayConfig, Side, board_rect_of};
+use crate::config::{Config, Corner, LabelPosition, OverlayConfig, Side, board_rect_of};
+use crate::panel::{Panel, PanelAction, PanelSettings, PanelStatus, Setting};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, anyhow};
 use shakmaty::Square;
@@ -9,6 +10,12 @@ use smithay_client_toolkit::reexports::calloop::EventLoop;
 use smithay_client_toolkit::reexports::calloop::channel::{Channel, Event as ChannelEvent};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape, WpCursorShapeDeviceV1,
+};
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -24,7 +31,7 @@ use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +58,7 @@ impl Scene {
 pub enum OverlayMsg {
     Scene(Scene),
     Board([[f64; 2]; 4]),
+    Status(PanelStatus),
     Quit,
 }
 
@@ -65,8 +73,6 @@ const BRACKET_INSET: f64 = 0.08;
 const BRACKET_ARM: f64 = 0.28;
 
 const BRACKET_WIDTH: f64 = 0.065;
-
-const BRACKET_COLOR: [u8; 4] = [55, 57, 66, 235];
 
 const BADGE_INSET: f64 = 0.045;
 
@@ -178,17 +184,17 @@ fn polygon_path(polygons: &[Vec<[f64; 2]>], map: impl Fn([f64; 2]) -> [f64; 2]) 
     pb.finish()
 }
 
-fn solid(color: [u8; 4]) -> Paint<'static> {
+pub fn solid(color: [u8; 4]) -> Paint<'static> {
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     paint.anti_alias = true;
     paint
 }
 
-fn load_font() -> Option<FontArc> {
+pub fn load_font(pattern: &str) -> Option<FontArc> {
     let mut candidates = Vec::new();
     if let Ok(output) = Command::new("fc-match")
-        .args(["-f", "%{file}", "sans-serif:bold"])
+        .args(["-f", "%{file}", pattern])
         .output()
         && output.status.success()
     {
@@ -196,13 +202,24 @@ fn load_font() -> Option<FontArc> {
             String::from_utf8_lossy(&output.stdout).trim(),
         ));
     }
-    for path in [
+    let bold = [
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+    ];
+    let regular = [
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    ] {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+    ];
+    let order = if pattern.contains("bold") {
+        bold.iter().chain(regular.iter())
+    } else {
+        regular.iter().chain(bold.iter())
+    };
+    for path in order {
         candidates.push(PathBuf::from(path));
     }
     candidates
@@ -220,7 +237,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(config: &Config) -> Result<Renderer> {
-        let font = load_font();
+        let font = load_font("sans-serif:bold");
         if font.is_none() {
             eprintln!(
                 "warning: no font found (install fontconfig or a TTF font); the eval label will not be shown"
@@ -232,6 +249,14 @@ impl Renderer {
             config: config.overlay.clone(),
             font,
         })
+    }
+
+    pub fn set_color(&mut self, color: [u8; 3]) {
+        self.config.color = color;
+    }
+
+    pub fn set_badge(&mut self, badge: bool) {
+        self.config.badge = badge;
     }
 
     pub fn set_corners(&mut self, corners: [[f64; 2]; 4]) -> Result<()> {
@@ -366,8 +391,12 @@ impl Renderer {
         let Some((from, to)) = scene.best else {
             return;
         };
-        let badge = scene.label.as_ref().filter(|_| self.font.is_some());
-        let paint = solid(BRACKET_COLOR);
+        let badge = scene
+            .label
+            .as_ref()
+            .filter(|_| self.font.is_some() && self.config.badge);
+        let [r, g, b] = self.config.color;
+        let paint = solid([r, g, b, 235]);
         for (sq, skip) in [(from, false), (to, badge.is_some())] {
             let size = square_size(sq, scene.side, board);
             let stroke = Stroke {
@@ -401,7 +430,7 @@ impl Renderer {
     }
 }
 
-fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let rect = Rect::from_xywh(x, y, w, h)?;
     let r = r.min(w / 2.0).min(h / 2.0);
     let mut pb = PathBuilder::new();
@@ -444,6 +473,13 @@ struct OverlayApp {
     configured: bool,
     exit: bool,
     input_region: Region,
+    seat_state: SeatState,
+    pointer: Option<wl_pointer::WlPointer>,
+    cursor_shapes: Option<CursorShapeManager>,
+    cursor: Option<WpCursorShapeDeviceV1>,
+    cursor_shape: Option<Shape>,
+    pointer_serial: u32,
+    panel: Option<PanelHost>,
 }
 
 impl OverlayApp {
@@ -548,36 +584,147 @@ impl OverlayApp {
         ) else {
             return;
         };
-        let stride = w as i32 * 4;
-        let (buffer, canvas) =
-            match self
-                .pool
-                .create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888)
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("warning: could not allocate an overlay buffer: {e}");
-                    return;
-                }
-            };
-        for (dst, src) in canvas
-            .chunks_exact_mut(4)
-            .zip(pixmap.data().chunks_exact(4))
-        {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
+        present(&mut self.pool, layer, &pixmap, scale);
+    }
+
+    fn panel_layer_is(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.panel
+            .as_ref()
+            .and_then(|host| host.layer.as_ref())
+            .is_some_and(|layer| layer.wl_surface() == surface)
+    }
+
+    fn place_panel(&mut self) {
+        let Some(host) = &mut self.panel else { return };
+        host.layer = None;
+        host.configured = false;
+        let surface = self.compositor.create_surface(&self.qh);
+        let layer = self.layer_shell.create_layer_surface(
+            &self.qh,
+            surface,
+            Layer::Overlay,
+            Some("chess-helper-panel"),
+            None,
+        );
+        let anchor = match host.panel.settings.corner {
+            Corner::TopRight => Anchor::TOP | Anchor::RIGHT,
+            Corner::BottomRight => Anchor::BOTTOM | Anchor::RIGHT,
+        };
+        layer.set_anchor(anchor);
+        layer.set_margin(PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN);
+        let (w, h) = host.panel.size();
+        layer.set_size(w, h);
+        layer.set_exclusive_zone(0);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+        host.size = (w, h);
+        host.layer = Some(layer);
+    }
+
+    fn resize_panel(&mut self) -> bool {
+        let Some(host) = &mut self.panel else {
+            return false;
+        };
+        let Some(layer) = &host.layer else {
+            return false;
+        };
+        let size = host.panel.size();
+        if size == host.size {
+            return false;
         }
-        let surface = layer.wl_surface();
-        surface.set_buffer_scale(scale);
-        surface.damage_buffer(0, 0, w as i32, h as i32);
-        if let Err(e) = buffer.attach_to(surface) {
-            eprintln!("warning: could not attach the overlay buffer: {e}");
+        host.size = size;
+        layer.set_size(size.0, size.1);
+        layer.commit();
+        true
+    }
+
+    fn draw_panel(&mut self) {
+        let Some(host) = &mut self.panel else { return };
+        let Some(layer) = &host.layer else { return };
+        if !host.configured {
             return;
         }
-        layer.commit();
+        let scale = host.scale.max(1);
+        let Some(pixmap) = host.panel.render(scale as f32) else {
+            return;
+        };
+        present(&mut self.pool, layer, &pixmap, scale);
     }
+
+    fn set_cursor(&mut self, force: bool) {
+        let Some(device) = &self.cursor else { return };
+        let over = self
+            .panel
+            .as_ref()
+            .is_some_and(|host| host.panel.over_target());
+        let shape = if over { Shape::Pointer } else { Shape::Default };
+        if force || self.cursor_shape != Some(shape) {
+            device.set_shape(self.pointer_serial, shape);
+            self.cursor_shape = Some(shape);
+        }
+    }
+
+    fn panel_action(&mut self, action: PanelAction) {
+        match action {
+            PanelAction::Setting(Setting::Color(color)) => {
+                self.renderer.set_color(color);
+                self.draw();
+            }
+            PanelAction::Setting(Setting::Badge(badge)) => {
+                self.renderer.set_badge(badge);
+                self.draw();
+            }
+            PanelAction::Setting(Setting::Corner(_)) => self.place_panel(),
+            _ => {}
+        }
+        if let Some(host) = &self.panel {
+            (host.on_action)(action);
+        }
+    }
+}
+
+const PANEL_MARGIN: i32 = 10;
+
+const BTN_LEFT: u32 = 0x110;
+
+struct PanelHost {
+    panel: Panel,
+    layer: Option<LayerSurface>,
+    size: (u32, u32),
+    scale: i32,
+    configured: bool,
+    on_action: Box<dyn Fn(PanelAction)>,
+}
+
+fn present(pool: &mut SlotPool, layer: &LayerSurface, pixmap: &Pixmap, scale: i32) {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let stride = w as i32 * 4;
+    let (buffer, canvas) =
+        match pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("warning: could not allocate an overlay buffer: {e}");
+                return;
+            }
+        };
+    for (dst, src) in canvas
+        .chunks_exact_mut(4)
+        .zip(pixmap.data().chunks_exact(4))
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    let surface = layer.wl_surface();
+    surface.set_buffer_scale(scale);
+    surface.damage_buffer(0, 0, w as i32, h as i32);
+    if let Err(e) = buffer.attach_to(surface) {
+        eprintln!("warning: could not attach the overlay buffer: {e}");
+        return;
+    }
+    layer.commit();
 }
 
 impl CompositorHandler for OverlayApp {
@@ -585,9 +732,18 @@ impl CompositorHandler for OverlayApp {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
+        if self.panel_layer_is(surface) {
+            if let Some(host) = &mut self.panel
+                && host.scale != new_factor
+            {
+                host.scale = new_factor;
+                self.draw_panel();
+            }
+            return;
+        }
         if new_factor != self.scale {
             self.scale = new_factor;
             self.draw();
@@ -638,6 +794,12 @@ impl OutputHandler for OverlayApp {
 
 impl LayerShellHandler for OverlayApp {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.panel_layer_is(layer.wl_surface()) {
+            if let Some(host) = &mut self.panel {
+                host.layer = None;
+            }
+            return;
+        }
         if self.is_current(layer) {
             self.exit = true;
         }
@@ -651,6 +813,13 @@ impl LayerShellHandler for OverlayApp {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
+        if self.panel_layer_is(layer.wl_surface()) {
+            if let Some(host) = &mut self.panel {
+                host.configured = true;
+            }
+            self.draw_panel();
+            return;
+        }
         if !self.is_current(layer) {
             return;
         }
@@ -664,6 +833,100 @@ impl LayerShellHandler for OverlayApp {
     }
 }
 
+impl SeatHandler for OverlayApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability != Capability::Pointer || self.pointer.is_some() || self.panel.is_none() {
+            return;
+        }
+        if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
+            self.cursor = self
+                .cursor_shapes
+                .as_ref()
+                .map(|shapes| shapes.get_shape_device(&pointer, qh));
+            self.pointer = Some(pointer);
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            if let Some(device) = self.cursor.take() {
+                device.destroy();
+            }
+            if let Some(pointer) = self.pointer.take() {
+                pointer.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for OverlayApp {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let mut redraw = false;
+        let mut entered = false;
+        let mut actions = Vec::new();
+        for event in events {
+            if !self.panel_layer_is(&event.surface) {
+                continue;
+            }
+            let Some(host) = &mut self.panel else { return };
+            let (x, y) = event.position;
+            match event.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.pointer_serial = serial;
+                    entered = true;
+                    redraw |= host.panel.hover_at(x, y);
+                }
+                PointerEventKind::Leave { .. } => redraw |= host.panel.leave(),
+                PointerEventKind::Motion { .. } => redraw |= host.panel.hover_at(x, y),
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    host.panel.press(x, y)
+                }
+                PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                    if let Some(action) = host.panel.release(x, y) {
+                        actions.push(action);
+                    }
+                    host.panel.hover_at(x, y);
+                    redraw = true;
+                }
+                _ => {}
+            }
+        }
+        self.set_cursor(entered);
+        for action in actions {
+            self.panel_action(action);
+        }
+        if !self.resize_panel() && redraw {
+            self.draw_panel();
+        }
+    }
+}
+
 impl ShmHandler for OverlayApp {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -674,14 +937,18 @@ impl ProvidesRegistryState for OverlayApp {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_registry!(OverlayApp);
 
 delegate_dispatch2!(OverlayApp);
 
-pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
+pub fn run(
+    config: &Config,
+    messages: Channel<OverlayMsg>,
+    on_panel: Option<Box<dyn Fn(PanelAction)>>,
+) -> Result<()> {
     let conn = Connection::connect_to_env().map_err(|e| {
         anyhow!("cannot connect to the Wayland display ({e}); is WAYLAND_DISPLAY set? Use `run --no-overlay` to run without the overlay")
     })?;
@@ -696,6 +963,17 @@ pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
     let shm = Shm::bind(&globals, &qh).context("wl_shm is not available")?;
     let pool = SlotPool::new(256 * 256 * 4, &shm).context("creating the overlay buffer pool")?;
     let input_region = Region::new(&compositor).context("creating the input region")?;
+    let panel = on_panel.map(|on_action| PanelHost {
+        panel: Panel::new(
+            PanelSettings::from_config(config),
+            PanelStatus::starting(config.side),
+        ),
+        layer: None,
+        size: (0, 0),
+        scale: 1,
+        configured: false,
+        on_action,
+    });
     let mut app = OverlayApp {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -719,6 +997,13 @@ pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
         configured: false,
         exit: false,
         input_region,
+        seat_state: SeatState::new(&globals, &qh),
+        pointer: None,
+        cursor_shapes: CursorShapeManager::bind(&globals, &qh).ok(),
+        cursor: None,
+        cursor_shape: None,
+        pointer_serial: 0,
+        panel,
     };
     event_queue
         .roundtrip(&mut app)
@@ -727,6 +1012,10 @@ pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
         .roundtrip(&mut app)
         .context("talking to the compositor")?;
     app.place(&config.corners);
+    if let Some(host) = &mut app.panel {
+        host.scale = app.scale;
+    }
+    app.place_panel();
 
     let mut event_loop: EventLoop<OverlayApp> =
         EventLoop::try_new().context("creating the overlay event loop")?;
@@ -746,6 +1035,13 @@ pub fn run(config: &Config, messages: Channel<OverlayMsg>) -> Result<()> {
                 match app.renderer.set_corners(corners) {
                     Ok(()) => app.place(&corners),
                     Err(e) => eprintln!("warning: {e:#}"),
+                }
+            }
+            ChannelEvent::Msg(OverlayMsg::Status(status)) => {
+                if let Some(host) = &mut app.panel
+                    && host.panel.set_status(status)
+                {
+                    app.draw_panel();
                 }
             }
             ChannelEvent::Msg(OverlayMsg::Quit) | ChannelEvent::Closed => app.exit = true,
