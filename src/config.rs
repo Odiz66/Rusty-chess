@@ -245,16 +245,6 @@ pub enum LabelPosition {
     Below,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum HintLevel {
-    Off,
-    Piece,
-    Square,
-    #[default]
-    Full,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
@@ -263,7 +253,6 @@ pub struct OverlayConfig {
     pub color: [u8; 3],
     pub badge: bool,
     pub arrows: bool,
-    pub hints: HintLevel,
 }
 
 impl Default for OverlayConfig {
@@ -274,7 +263,6 @@ impl Default for OverlayConfig {
             color: [40, 40, 40],
             badge: true,
             arrows: false,
-            hints: HintLevel::Full,
         }
     }
 }
