@@ -166,6 +166,7 @@ pub struct EngineConfig {
     pub threads: u32,
     pub hash_mb: u32,
     pub elo: u32,
+    pub lines: u32,
 }
 
 impl Default for EngineConfig {
@@ -176,6 +177,7 @@ impl Default for EngineConfig {
             threads: 0,
             hash_mb: 0,
             elo: 0,
+            lines: 1,
         }
     }
 }
@@ -243,6 +245,16 @@ pub enum LabelPosition {
     Below,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HintLevel {
+    Off,
+    Piece,
+    Square,
+    #[default]
+    Full,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
@@ -250,6 +262,8 @@ pub struct OverlayConfig {
     pub font_size: f64,
     pub color: [u8; 3],
     pub badge: bool,
+    pub arrows: bool,
+    pub hints: HintLevel,
 }
 
 impl Default for OverlayConfig {
@@ -259,6 +273,8 @@ impl Default for OverlayConfig {
             font_size: 20.0,
             color: [40, 40, 40],
             badge: true,
+            arrows: false,
+            hints: HintLevel::Full,
         }
     }
 }
