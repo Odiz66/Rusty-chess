@@ -795,12 +795,11 @@ pub struct LearnResult {
     pub saved: usize,
 }
 
-pub fn learn(
-    flat: &RgbImage,
-    side: Side,
-    config: &DetectionConfig,
-    dir: &Path,
-) -> Result<LearnResult> {
+pub fn looks_like_start(flat: &RgbImage, config: &DetectionConfig) -> bool {
+    start_check(flat, config).1.is_empty()
+}
+
+fn start_check(flat: &RgbImage, config: &DetectionConfig) -> (Vec<Patch>, Vec<String>) {
     let mask = square_mask(config.mask_label_corners);
     let threshold = config.foreground_threshold as f32;
     let empty: Vec<(bool, Vec<[f32; 3]>)> = (16..48)
@@ -831,6 +830,16 @@ pub fn learn(
             ));
         }
     }
+    (patches, problems)
+}
+
+pub fn learn(
+    flat: &RgbImage,
+    side: Side,
+    config: &DetectionConfig,
+    dir: &Path,
+) -> Result<LearnResult> {
+    let (patches, problems) = start_check(flat, config);
     if !problems.is_empty() {
         bail!(
             "the board does not look like the starting position ({}{}). Check that the game shows the starting position and that the corners are right (`chess-helper detect --debug` saves the flattened board)",
