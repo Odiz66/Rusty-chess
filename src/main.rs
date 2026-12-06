@@ -1,10 +1,10 @@
 mod calibration;
 mod capture;
-mod coach;
 mod commands;
 mod config;
 mod detection;
 mod engine;
+mod history;
 mod ipc;
 mod openings;
 mod overlay;
@@ -109,8 +109,6 @@ enum Cmd {
     Quit,
     #[command(about = "Copy the position of the running instance (FEN) to the clipboard")]
     CopyFen,
-    #[command(about = "Show or hide what the opponent threatens on the board")]
-    Threat,
     #[command(about = "Get the newest version from GitHub, build it and restart")]
     Update,
     #[command(about = "Detect the current position once and print its FEN")]
@@ -156,7 +154,6 @@ fn main() -> ExitCode {
         Cmd::Status => cmd_client(Command::Status),
         Cmd::Quit => cmd_client(Command::Quit),
         Cmd::CopyFen => cmd_client(Command::CopyFen),
-        Cmd::Threat => cmd_client(Command::Threat),
         Cmd::Update => cmd_update(),
         Cmd::Detect { debug, out, image } => cmd_detect(debug, &out, image.as_deref()),
     };
