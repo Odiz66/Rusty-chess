@@ -14,7 +14,7 @@ const THINK_TIMES: [u64; 4] = [250, 500, 1000, 2000];
 
 const THREAD_CHOICES: [u32; 4] = [0, 8, 4, 2];
 
-const MEMORY_CHOICES: [u32; 3] = [0, 512, 256];
+const MEMORY_CHOICES: [u32; 4] = [256, 512, 1024, 2048];
 
 const ELO_MIN: u32 = 600;
 
@@ -363,7 +363,7 @@ impl PanelSettings {
 pub fn elo_label(elo: u32) -> String {
     match elo {
         0 => "Max".to_string(),
-        e if e < APPROXIMATE_BELOW => format!("≈ {e} Elo"),
+        e if e < APPROXIMATE_BELOW => format!("~{e} Elo"),
         e => format!("{e} Elo"),
     }
 }
@@ -843,20 +843,25 @@ impl Ui<'_> {
         }
     }
 
+    fn king(&mut self, cx: f32, cy: f32, color: [u8; 3]) {
+        self.fill(Area::new(cx - 1.1, cy - 11.2, 2.2, 6.2), 0.8, color);
+        self.fill(Area::new(cx - 3.0, cy - 9.5, 6.0, 2.2), 0.8, color);
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - 6.8, cy + 0.2);
+        pb.quad_to(cx - 7.8, cy - 6.6, cx, cy - 4.8);
+        pb.quad_to(cx + 7.8, cy - 6.6, cx + 6.8, cy + 0.2);
+        pb.line_to(cx + 4.3, cy + 5.0);
+        pb.line_to(cx - 4.3, cy + 5.0);
+        pb.close();
+        self.path_fill(pb, color);
+        self.fill(Area::new(cx - 7.4, cy + 5.8, 14.8, 3.4), 1.6, color);
+    }
+
     fn logo(&mut self, cx: f32, cy: f32) {
         let accent = self.c.accent;
         let on = self.c.on_accent;
         self.circle(cx, cy, 14.0, accent);
-        let knight = self.bold.is_some_and(|f| {
-            f.glyph_id('♞').0 != 0 && f.outline_glyph(f.glyph_id('♞').with_scale(18.0)).is_some()
-        });
-        let (text, px) = if knight { ("♞", 19.0) } else { ("R", 16.0) };
-        self.text(
-            text,
-            cx,
-            cy + px * 0.36,
-            Style::new(px, true, on).align(Align::Center),
-        );
+        self.king(cx, cy + 0.6, on);
     }
 
     fn icon_button(&mut self, area: Area, icon: Icon, target: Target) {
@@ -1438,17 +1443,18 @@ impl Panel {
             .collect();
         ui.segmented(x, 298.0, cw, &threads);
         ui.text("Stockfish memory", x, 356.0, label);
+        let memory_now = if s.hash_mb == 0 {
+            s.auto_hash_mb
+        } else {
+            s.hash_mb
+        };
         let memory: Vec<(String, Target, bool)> = MEMORY_CHOICES
             .iter()
             .map(|&m| {
                 (
-                    if m == 0 {
-                        format!("Auto ({})", memory_label(s.auto_hash_mb))
-                    } else {
-                        memory_label(m)
-                    },
+                    memory_label(m),
                     Target::Act(PanelAction::Setting(Setting::HashMb(m))),
-                    s.hash_mb == m,
+                    memory_now == m,
                 )
             })
             .collect();
@@ -1744,7 +1750,7 @@ mod tests {
             Some(PanelAction::Setting(Setting::Elo(0)))
         );
         assert_eq!(elo_label(0), "Max");
-        assert_eq!(elo_label(800), "≈ 800 Elo");
+        assert_eq!(elo_label(800), "~800 Elo");
         assert_eq!(elo_label(2000), "2000 Elo");
         let four = Target::Act(PanelAction::Setting(Setting::Threads(4)));
         assert_eq!(
@@ -1808,6 +1814,31 @@ mod tests {
         let (x, y) = center_of(&panel, Target::Act(PanelAction::Command(Command::Resync)));
         panel.press(x, y);
         assert_eq!(panel.release(x, y + 60.0), None);
+    }
+
+    #[test]
+    fn memory_choices_and_default_colours() {
+        let mut panel = settings_panel(Tab::Engine);
+        panel.render(1.0);
+        let one_gb = Target::Act(PanelAction::Setting(Setting::HashMb(1024)));
+        let two_gb = Target::Act(PanelAction::Setting(Setting::HashMb(2048)));
+        assert!(panel.targets.iter().any(|(_, t)| *t == one_gb));
+        assert_eq!(
+            click(&mut panel, two_gb),
+            Some(PanelAction::Setting(Setting::HashMb(2048)))
+        );
+        assert_eq!(memory_label(2048), "2 GB");
+        let defaults = crate::config::PanelConfig::default();
+        let mono = THEMES
+            .iter()
+            .find(|(name, _)| *name == "Mono")
+            .expect("mono")
+            .1;
+        assert_eq!(defaults.background, mono.background);
+        assert_eq!(defaults.buttons, mono.buttons);
+        assert_eq!(defaults.highlight, mono.highlight);
+        assert_eq!(defaults.text, mono.text);
+        assert_eq!(crate::config::OverlayConfig::default().color, mono.hints);
     }
 
     #[test]
