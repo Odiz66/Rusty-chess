@@ -48,9 +48,12 @@ enum Backend {
     Image(PathBuf),
 }
 
+const BYTES_PER_CONNECTION: usize = 64 * 1024 * 1024;
+
 pub struct Capturer {
     backend: Backend,
     allow_fallback: bool,
+    captured_bytes: usize,
 }
 
 impl Capturer {
@@ -60,6 +63,7 @@ impl Capturer {
                 Ok(conn) => Ok(Capturer {
                     backend: Backend::Wayshot(Box::new(conn)),
                     allow_fallback: true,
+                    captured_bytes: 0,
                 }),
                 Err(e) => {
                     eprintln!(
@@ -69,6 +73,7 @@ impl Capturer {
                     Ok(Capturer {
                         backend: Backend::Grim,
                         allow_fallback: false,
+                        captured_bytes: 0,
                     })
                 }
             },
@@ -81,6 +86,7 @@ impl Capturer {
                 Ok(Capturer {
                     backend: Backend::Wayshot(Box::new(conn)),
                     allow_fallback: false,
+                    captured_bytes: 0,
                 })
             }
             CaptureBackend::Grim => {
@@ -88,6 +94,7 @@ impl Capturer {
                 Ok(Capturer {
                     backend: Backend::Grim,
                     allow_fallback: false,
+                    captured_bytes: 0,
                 })
             }
         }
@@ -98,13 +105,20 @@ impl Capturer {
         Ok(Capturer {
             backend: Backend::Image(path.to_path_buf()),
             allow_fallback: false,
+            captured_bytes: 0,
         })
     }
 
     pub fn capture(&mut self, rect: Rect) -> Result<Frame> {
         match &self.backend {
             Backend::Wayshot(conn) => match capture_wayshot(conn, rect) {
-                Ok(frame) => Ok(frame),
+                Ok(frame) => {
+                    self.captured_bytes += frame.image.as_raw().len();
+                    if self.captured_bytes >= BYTES_PER_CONNECTION {
+                        self.reconnect();
+                    }
+                    Ok(frame)
+                }
                 Err(e) if self.allow_fallback => {
                     eprintln!("warning: {e:#}; switching to grim");
                     check_grim()?;
@@ -125,6 +139,14 @@ impl Capturer {
 }
 
 impl Capturer {
+    fn reconnect(&mut self) {
+        self.captured_bytes = 0;
+        match WayshotConnection::new() {
+            Ok(conn) => self.backend = Backend::Wayshot(Box::new(conn)),
+            Err(e) => eprintln!("warning: could not reconnect for screenshots: {e}"),
+        }
+    }
+
     pub fn capture_screen(&mut self) -> Result<Frame> {
         let rect = match &self.backend {
             Backend::Wayshot(conn) => {
