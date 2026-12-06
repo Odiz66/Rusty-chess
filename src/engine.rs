@@ -395,6 +395,14 @@ pub enum Score {
 }
 
 impl Score {
+    pub fn win_fraction(self) -> f32 {
+        match self {
+            Score::Mate(n) if n > 0 => 1.0,
+            Score::Mate(_) => 0.0,
+            Score::Cp(cp) => (1.0 / (1.0 + (-0.003_682_08 * cp as f64).exp())) as f32,
+        }
+    }
+
     pub fn label(self) -> String {
         match self {
             Score::Cp(cp) => format!("{:+.1}", cp as f64 / 100.0),
@@ -586,6 +594,17 @@ mod tests {
         assert!(counts[0] < 4000 && counts[3] > 0);
         let sharp = choose_line(&lines, Some("b"), Some(0.001), &mut seed).unwrap();
         assert_eq!(sharp.moves[0], "a");
+    }
+
+    #[test]
+    fn winning_chances_for_the_eval_bar() {
+        assert!((Score::Cp(0).win_fraction() - 0.5).abs() < 1e-6);
+        assert!((Score::Cp(100).win_fraction() - 0.591).abs() < 0.002);
+        assert!((Score::Cp(-100).win_fraction() - 0.409).abs() < 0.002);
+        assert!(Score::Cp(500).win_fraction() > 0.85);
+        assert!(Score::Cp(-500).win_fraction() < 0.15);
+        assert_eq!(Score::Mate(3).win_fraction(), 1.0);
+        assert_eq!(Score::Mate(-2).win_fraction(), 0.0);
     }
 
     #[test]
