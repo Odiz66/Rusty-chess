@@ -1,23 +1,41 @@
 use crate::calibration::Homography;
 use crate::capture::Capturer;
 use crate::config::{Config, Side, config_dir, templates_dir};
-use crate::detection::{Detector, FEATURE_BOARD, Flattener};
+use crate::detection::{Cell, Detection, Detector, FEATURE_BOARD, Flattener};
 use crate::engine::{Analysis, Engine, EngineEvent};
 use crate::ipc::Command;
 use crate::overlay::{OverlayMsg, Scene};
-use crate::tracking::{TrackEvent, Tracker};
+use crate::tracking::{TrackEvent, Tracker, equals_board, observation, rotated};
 use crate::{calibration, detection, ipc, overlay};
 use anyhow::{Context, Result, anyhow};
+use image::RgbImage;
 use shakmaty::fen::Fen;
 use shakmaty::san::San;
 use shakmaty::uci::UciMove;
-use shakmaty::{Chess, Position, Square};
+use shakmaty::{Board, Chess, Position, Square};
 use smithay_client_toolkit::reexports::calloop::channel as overlay_channel;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn could_be_start(det: &Detection) -> bool {
+    det.cells.iter().enumerate().all(|(i, cell)| {
+        let home_row = !(2..6).contains(&(i / 8));
+        match cell {
+            Cell::Unknown => true,
+            Cell::Empty => !home_row,
+            Cell::Piece(_) => home_row,
+        }
+    })
+}
+
+fn reads_as_start(det: &Detection, side: Side) -> bool {
+    let seen = observation(det, side);
+    let start = Board::new();
+    equals_board(&start, &seen) || equals_board(&start, &rotated(&seen))
+}
 
 fn make_capturer(config: &Config, image: Option<&Path>) -> Result<Capturer> {
     match image {
@@ -410,6 +428,7 @@ struct Session {
     board_hidden: bool,
     last_search: Option<Instant>,
     search_error_shown: bool,
+    relearn_allowed: bool,
     overlay: Option<overlay_channel::Sender<OverlayMsg>>,
     scene: Option<Scene>,
     shown: Vec<ShownMarks>,
@@ -467,6 +486,7 @@ impl Session {
             board_hidden: false,
             last_search: None,
             search_error_shown: false,
+            relearn_allowed: true,
             overlay,
             scene: None,
             shown: Vec::new(),
@@ -510,7 +530,24 @@ impl Session {
             println!("The board is back in view.");
             self.publish();
         }
-        let det = self.detector.detect(&flat, self.mask.as_deref());
+        let mut det = self.detector.detect(&flat, self.mask.as_deref());
+        if self.relearn_allowed
+            && self.mask.is_none()
+            && could_be_start(&det)
+            && !reads_as_start(&det, self.tracker.side())
+            && detection::looks_like_start(&flat, &self.config.detection)
+        {
+            self.relearn_allowed = false;
+            match self.learn_again(&flat) {
+                Ok(()) => {
+                    println!(
+                        "The pieces look different at this board size; learned them again from the starting position."
+                    );
+                    det = self.detector.detect(&flat, None);
+                }
+                Err(e) => eprintln!("warning: could not learn the pieces again: {e:#}"),
+            }
+        }
         let before = self.tracker.position().clone();
         match self.tracker.update(&det, now) {
             Ok(event) => self.handle(event, &before),
@@ -523,6 +560,16 @@ impl Session {
                 self.publish();
             }
         }
+        Ok(())
+    }
+
+    fn learn_again(&mut self, flat: &RgbImage) -> Result<()> {
+        let dir = templates_dir()?;
+        detection::learn(flat, self.tracker.side(), &self.config.detection, &dir)?;
+        self.detector = Detector::new(
+            detection::load_templates(&dir)?,
+            self.config.detection.clone(),
+        );
         Ok(())
     }
 
@@ -584,6 +631,7 @@ impl Session {
         self.config.corners = corners;
         self.homography = homography;
         self.flattener = None;
+        self.relearn_allowed = true;
         match Config::load() {
             Ok(mut stored) => {
                 stored.corners = corners;
@@ -672,6 +720,7 @@ impl Session {
             }
             Command::Resync => {
                 self.tracker.request_resync();
+                self.relearn_allowed = true;
                 "resyncing from the board".to_string()
             }
             Command::Flip => {
