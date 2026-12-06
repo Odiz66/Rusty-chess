@@ -1,28 +1,14 @@
-use crate::config::{Config, Corner, EngineConfig, Side};
+use crate::config::{Config, EngineConfig, Side};
 use crate::ipc::Command;
 use crate::overlay::{load_font, rounded_rect, solid};
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use tiny_skia::{FillRule, LineCap, LineJoin, PathBuilder, Pixmap, Stroke, Transform};
 
-const BG: [u8; 3] = [30, 31, 38];
-const CARD: [u8; 3] = [42, 44, 54];
-const HOVER: [u8; 3] = [54, 57, 70];
-const LINE: [u8; 3] = [60, 63, 76];
-const TEXT: [u8; 3] = [232, 234, 240];
-const DIM: [u8; 3] = [150, 154, 170];
-const ACCENT: [u8; 3] = [88, 166, 255];
-const ACCENT_HOVER: [u8; 3] = [116, 182, 255];
 const GREEN: [u8; 3] = [80, 200, 120];
 const ORANGE: [u8; 3] = [255, 170, 60];
 const RED: [u8; 3] = [235, 80, 80];
-
-pub const HINT_COLORS: [[u8; 3]; 5] = [
-    [55, 57, 66],
-    [88, 166, 255],
-    [80, 200, 120],
-    [255, 170, 60],
-    [235, 80, 80],
-];
+const WHITE: [u8; 3] = [255, 255, 255];
+const INK: [u8; 3] = [17, 17, 20];
 
 const THINK_TIMES: [u64; 4] = [250, 500, 1000, 2000];
 
@@ -30,7 +16,209 @@ const THREAD_CHOICES: [u32; 4] = [0, 8, 4, 2];
 
 const MEMORY_CHOICES: [u32; 3] = [0, 512, 256];
 
+const ELO_MIN: u32 = 600;
+
+const ELO_MAX: u32 = 3000;
+
+const ELO_STEP: u32 = 100;
+
+const ELO_STEPS: usize = ((ELO_MAX - ELO_MIN) / ELO_STEP) as usize + 1;
+
+const APPROXIMATE_BELOW: u32 = 1320;
+
 const WIDTH: f32 = 360.0;
+
+pub const HOME_POSITION: [i32; 2] = [10, 10];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colors {
+    pub background: [u8; 3],
+    pub buttons: [u8; 3],
+    pub highlight: [u8; 3],
+    pub text: [u8; 3],
+    pub hints: [u8; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Background,
+    Buttons,
+    Highlight,
+    Text,
+    Hints,
+}
+
+impl Colors {
+    pub fn get(&self, part: Part) -> [u8; 3] {
+        match part {
+            Part::Background => self.background,
+            Part::Buttons => self.buttons,
+            Part::Highlight => self.highlight,
+            Part::Text => self.text,
+            Part::Hints => self.hints,
+        }
+    }
+
+    pub fn with(mut self, part: Part, color: [u8; 3]) -> Colors {
+        match part {
+            Part::Background => self.background = color,
+            Part::Buttons => self.buttons = color,
+            Part::Highlight => self.highlight = color,
+            Part::Text => self.text = color,
+            Part::Hints => self.hints = color,
+        }
+        self
+    }
+}
+
+const fn theme(
+    background: [u8; 3],
+    buttons: [u8; 3],
+    highlight: [u8; 3],
+    text: [u8; 3],
+    hints: [u8; 3],
+) -> Colors {
+    Colors {
+        background,
+        buttons,
+        highlight,
+        text,
+        hints,
+    }
+}
+
+pub const THEMES: [(&str, Colors); 8] = [
+    (
+        "Dark",
+        theme(
+            [30, 31, 38],
+            [42, 44, 54],
+            [88, 166, 255],
+            [232, 234, 240],
+            [55, 57, 66],
+        ),
+    ),
+    (
+        "Light",
+        theme(
+            [246, 247, 250],
+            [226, 230, 238],
+            [37, 99, 235],
+            [28, 31, 38],
+            [55, 57, 66],
+        ),
+    ),
+    (
+        "Midnight",
+        theme(
+            [13, 20, 38],
+            [27, 39, 64],
+            [56, 189, 248],
+            [224, 236, 255],
+            [14, 116, 144],
+        ),
+    ),
+    (
+        "Forest",
+        theme(
+            [18, 30, 24],
+            [32, 52, 41],
+            [74, 222, 128],
+            [220, 242, 228],
+            [21, 128, 61],
+        ),
+    ),
+    (
+        "Rose",
+        theme(
+            [38, 20, 30],
+            [64, 34, 50],
+            [244, 114, 182],
+            [253, 232, 243],
+            [190, 24, 93],
+        ),
+    ),
+    (
+        "Sunset",
+        theme(
+            [36, 22, 16],
+            [62, 38, 26],
+            [251, 146, 60],
+            [255, 237, 213],
+            [194, 65, 12],
+        ),
+    ),
+    (
+        "Purple",
+        theme(
+            [26, 20, 40],
+            [44, 34, 68],
+            [167, 139, 250],
+            [237, 233, 254],
+            [109, 40, 217],
+        ),
+    ),
+    (
+        "Mono",
+        theme(
+            [20, 20, 20],
+            [44, 44, 44],
+            [230, 230, 230],
+            [240, 240, 240],
+            [40, 40, 40],
+        ),
+    ),
+];
+
+pub const PALETTE: [[u8; 3]; 32] = [
+    [255, 255, 255],
+    [228, 231, 236],
+    [180, 185, 195],
+    [120, 126, 138],
+    [75, 80, 92],
+    [42, 44, 54],
+    [30, 31, 38],
+    [10, 10, 12],
+    [254, 202, 202],
+    [248, 113, 113],
+    [220, 38, 38],
+    [127, 29, 29],
+    [253, 186, 116],
+    [249, 115, 22],
+    [250, 204, 21],
+    [133, 77, 14],
+    [187, 247, 208],
+    [74, 222, 128],
+    [22, 163, 74],
+    [20, 83, 45],
+    [94, 234, 212],
+    [13, 148, 136],
+    [125, 211, 252],
+    [14, 165, 233],
+    [88, 166, 255],
+    [37, 99, 235],
+    [30, 58, 138],
+    [199, 210, 254],
+    [167, 139, 250],
+    [124, 58, 237],
+    [244, 114, 182],
+    [190, 24, 93],
+];
+
+const PARTS: [(Part, &str); 5] = [
+    (Part::Background, "Panel"),
+    (Part::Buttons, "Buttons"),
+    (Part::Highlight, "Accent"),
+    (Part::Text, "Text"),
+    (Part::Hints, "Hints"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Engine,
+    Colours,
+    Panel,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
@@ -78,10 +266,15 @@ pub enum Setting {
     ThinkMs(u64),
     Threads(u32),
     HashMb(u32),
-    Color([u8; 3]),
-    Corner(Corner),
+    Elo(u32),
+    Colors(Colors),
     Badge(bool),
     StartFolded(bool),
+    Place {
+        position: [i32; 2],
+        right: bool,
+        bottom: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -97,12 +290,22 @@ pub enum View {
     Settings,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    Button,
+    Slider,
+    Handle,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Target {
     Open,
     Fold,
     ShowSettings,
     Back,
+    Tab(Tab),
+    Part(Part),
+    Slider,
     Act(PanelAction),
 }
 
@@ -111,13 +314,16 @@ pub struct PanelSettings {
     pub think_ms: u64,
     pub threads: u32,
     pub hash_mb: u32,
+    pub elo: u32,
     pub auto_threads: u32,
     pub auto_hash_mb: u32,
     pub cpus: u32,
-    pub color: [u8; 3],
-    pub corner: Corner,
+    pub colors: Colors,
     pub badge: bool,
     pub start_folded: bool,
+    pub position: [i32; 2],
+    pub right: bool,
+    pub bottom: bool,
 }
 
 impl PanelSettings {
@@ -127,20 +333,115 @@ impl PanelSettings {
             hash_mb: 0,
             ..config.engine.clone()
         };
+        let panel = &config.panel;
         PanelSettings {
             think_ms: config.engine.think_ms,
             threads: config.engine.threads,
             hash_mb: config.engine.hash_mb,
+            elo: config.engine.elo,
             auto_threads: auto.effective_threads(),
             auto_hash_mb: auto.effective_hash_mb(),
             cpus: std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(2),
-            color: config.overlay.color,
-            corner: config.panel.corner,
+            colors: Colors {
+                background: panel.background,
+                buttons: panel.buttons,
+                highlight: panel.highlight,
+                text: panel.text,
+                hints: config.overlay.color,
+            },
             badge: config.overlay.badge,
-            start_folded: config.panel.start_folded,
+            start_folded: panel.start_folded,
+            position: panel.position,
+            right: panel.right,
+            bottom: panel.bottom,
         }
+    }
+}
+
+pub fn elo_label(elo: u32) -> String {
+    match elo {
+        0 => "Max".to_string(),
+        e if e < APPROXIMATE_BELOW => format!("≈ {e} Elo"),
+        e => format!("{e} Elo"),
+    }
+}
+
+fn elo_index(elo: u32) -> usize {
+    if elo == 0 {
+        ELO_STEPS
+    } else {
+        ((elo.clamp(ELO_MIN, ELO_MAX) - ELO_MIN) / ELO_STEP) as usize
+    }
+}
+
+fn index_elo(index: usize) -> u32 {
+    if index >= ELO_STEPS {
+        0
+    } else {
+        ELO_MIN + ELO_STEP * index as u32
+    }
+}
+
+pub fn memory_label(mb: u32) -> String {
+    if mb >= 1024 && mb.is_multiple_of(1024) {
+        format!("{} GB", mb / 1024)
+    } else {
+        format!("{mb} MB")
+    }
+}
+
+pub fn seconds_label(ms: u64) -> String {
+    let s = ms as f64 / 1000.0;
+    if (s * 10.0).fract() == 0.0 {
+        format!("{s:.1} s")
+    } else {
+        format!("{s:.2} s")
+    }
+}
+
+fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+    [0, 1, 2].map(|i| (a[i] as f32 * (1.0 - t) + b[i] as f32 * t).round() as u8)
+}
+
+fn luminance(c: [u8; 3]) -> f32 {
+    (0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32) / 255.0
+}
+
+#[derive(Clone, Copy)]
+struct Shades {
+    bg: [u8; 3],
+    card: [u8; 3],
+    hover: [u8; 3],
+    line: [u8; 3],
+    text: [u8; 3],
+    dim: [u8; 3],
+    accent: [u8; 3],
+    accent_hover: [u8; 3],
+    on_accent: [u8; 3],
+}
+
+fn shades(c: &Colors) -> Shades {
+    let light_accent = luminance(c.highlight) > 0.6;
+    Shades {
+        bg: c.background,
+        card: c.buttons,
+        hover: mix(c.buttons, c.text, 0.12),
+        line: mix(c.background, c.text, 0.18),
+        text: c.text,
+        dim: mix(c.text, c.background, 0.38),
+        accent: c.highlight,
+        accent_hover: if light_accent {
+            mix(c.highlight, INK, 0.12)
+        } else {
+            mix(c.highlight, WHITE, 0.16)
+        },
+        on_accent: if luminance(c.highlight) > 0.55 {
+            INK
+        } else {
+            WHITE
+        },
     }
 }
 
@@ -216,6 +517,7 @@ struct Ui<'a> {
     regular: Option<&'a FontArc>,
     hover: Option<Target>,
     targets: Vec<(Area, Target)>,
+    c: Shades,
 }
 
 fn text_width(font: &FontArc, text: &str, px: f32) -> f32 {
@@ -234,11 +536,15 @@ fn text_width(font: &FontArc, text: &str, px: f32) -> f32 {
 }
 
 impl Ui<'_> {
+    fn paint(color: [u8; 3]) -> tiny_skia::Paint<'static> {
+        solid([color[0], color[1], color[2], 255])
+    }
+
     fn path_fill(&mut self, pb: PathBuilder, color: [u8; 3]) {
         if let Some(path) = pb.finish() {
             self.pixmap.fill_path(
                 &path,
-                &solid([color[0], color[1], color[2], 255]),
+                &Self::paint(color),
                 FillRule::Winding,
                 Transform::from_scale(self.scale, self.scale),
                 None,
@@ -256,7 +562,7 @@ impl Ui<'_> {
             };
             self.pixmap.stroke_path(
                 &path,
-                &solid([color[0], color[1], color[2], 255]),
+                &Self::paint(color),
                 &stroke,
                 Transform::from_scale(self.scale, self.scale),
                 None,
@@ -268,7 +574,7 @@ impl Ui<'_> {
         if let Some(path) = rounded_rect(a.x, a.y, a.w, a.h, radius) {
             self.pixmap.fill_path(
                 &path,
-                &solid([color[0], color[1], color[2], 255]),
+                &Self::paint(color),
                 FillRule::Winding,
                 Transform::from_scale(self.scale, self.scale),
                 None,
@@ -284,7 +590,7 @@ impl Ui<'_> {
             };
             self.pixmap.stroke_path(
                 &path,
-                &solid([color[0], color[1], color[2], 255]),
+                &Self::paint(color),
                 &stroke,
                 Transform::from_scale(self.scale, self.scale),
                 None,
@@ -293,13 +599,9 @@ impl Ui<'_> {
     }
 
     fn circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3]) {
-        if let Some(pb) = PathBuilder::from_circle(cx, cy, r).map(|p| {
-            let mut b = PathBuilder::new();
-            b.push_path(&p);
-            b
-        }) {
-            self.path_fill(pb, color);
-        }
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, r);
+        self.path_fill(pb, color);
     }
 
     fn ring(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], width: f32) {
@@ -331,6 +633,19 @@ impl Ui<'_> {
         }
         pb.close();
         self.path_fill(pb, color);
+    }
+
+    fn font(&self, bold: bool) -> Option<&FontArc> {
+        if bold {
+            self.bold.or(self.regular)
+        } else {
+            self.regular.or(self.bold)
+        }
+    }
+
+    fn width_of(&self, text: &str, style: Style) -> f32 {
+        self.font(style.bold)
+            .map_or(0.0, |f| text_width(f, text, style.px))
     }
 
     fn fit(&self, text: &str, style: Style, max: f32) -> String {
@@ -376,17 +691,11 @@ impl Ui<'_> {
         }
     }
 
-    fn width_of(&self, text: &str, style: Style) -> f32 {
-        let font = if style.bold { self.bold } else { self.regular };
-        font.or(self.bold)
-            .map_or(0.0, |f| text_width(f, text, style.px))
-    }
-
     fn text(&mut self, text: &str, x: f32, baseline: f32, style: Style) {
-        let Some(font) = (if style.bold { self.bold } else { self.regular }).or(self.bold) else {
+        let Some(font) = self.font(style.bold).cloned() else {
             return;
         };
-        let width = text_width(font, text, style.px);
+        let width = text_width(&font, text, style.px);
         let x = match style.align {
             Align::Left => x,
             Align::Center => x - width / 2.0,
@@ -535,7 +844,9 @@ impl Ui<'_> {
     }
 
     fn logo(&mut self, cx: f32, cy: f32) {
-        self.circle(cx, cy, 14.0, ACCENT);
+        let accent = self.c.accent;
+        let on = self.c.on_accent;
+        self.circle(cx, cy, 14.0, accent);
         let knight = self.bold.is_some_and(|f| {
             f.glyph_id('♞').0 != 0 && f.outline_glyph(f.glyph_id('♞').with_scale(18.0)).is_some()
         });
@@ -544,33 +855,37 @@ impl Ui<'_> {
             text,
             cx,
             cy + px * 0.36,
-            Style::new(px, true, TEXT).align(Align::Center),
+            Style::new(px, true, on).align(Align::Center),
         );
     }
 
     fn icon_button(&mut self, area: Area, icon: Icon, target: Target) {
         if self.hovered(target) {
-            self.fill(area, 10.0, HOVER);
+            let hover = self.c.hover;
+            self.fill(area, 10.0, hover);
         }
-        self.icon(icon, area.x + area.w / 2.0, area.y + area.h / 2.0, DIM);
+        let dim = self.c.dim;
+        self.icon(icon, area.x + area.w / 2.0, area.y + area.h / 2.0, dim);
         self.targets.push((area, target));
     }
 
     fn button(&mut self, area: Area, label: &str, icon: Icon, target: Target, active: bool) {
         let hover = self.hovered(target);
+        let c = self.c;
         let fill = match (active, hover) {
-            (true, true) => ACCENT_HOVER,
-            (true, false) => ACCENT,
-            (false, true) => HOVER,
-            (false, false) => CARD,
+            (true, true) => c.accent_hover,
+            (true, false) => c.accent,
+            (false, true) => c.hover,
+            (false, false) => c.card,
         };
+        let ink = if active { c.on_accent } else { c.text };
         self.fill(area, 12.0, fill);
-        self.icon(icon, area.x + 26.0, area.y + area.h / 2.0, TEXT);
+        self.icon(icon, area.x + 26.0, area.y + area.h / 2.0, ink);
         self.text(
             label,
             area.x + 46.0,
             area.y + area.h / 2.0 + 6.0,
-            Style::new(15.5, true, TEXT),
+            Style::new(15.5, true, ink),
         );
         self.targets.push((area, target));
     }
@@ -578,44 +893,46 @@ impl Ui<'_> {
     fn segmented(&mut self, x: f32, y: f32, w: f32, options: &[(String, Target, bool)]) {
         let n = options.len().max(1) as f32;
         let sw = w / n;
+        let c = self.c;
         for (i, (label, target, selected)) in options.iter().enumerate() {
             let area = Area::new(x + i as f32 * sw + 2.0, y, sw - 4.0, 32.0);
             let fill = match (*selected, self.hovered(*target)) {
-                (true, _) => ACCENT,
-                (false, true) => HOVER,
-                (false, false) => CARD,
+                (true, _) => c.accent,
+                (false, true) => c.hover,
+                (false, false) => c.card,
             };
+            let ink = if *selected { c.on_accent } else { c.text };
             self.fill(area, 9.0, fill);
-            self.text(
-                label,
-                area.x + area.w / 2.0,
-                area.y + 21.0,
-                Style::new(13.0, *selected, TEXT).align(Align::Center),
-            );
+            let style = Style::new(13.0, *selected, ink).align(Align::Center);
+            let label = self.fit(label, style, area.w - 6.0);
+            self.text(&label, area.x + area.w / 2.0, area.y + 21.0, style);
             self.targets.push((area, *target));
         }
     }
 
     fn toggle(&mut self, x: f32, y: f32, w: f32, label: &str, on: bool, target: Target) {
+        let c = self.c;
         let row = Area::new(x, y, w, 30.0);
         if self.hovered(target) {
-            self.fill(Area::new(x - 8.0, y - 3.0, w + 16.0, 36.0), 9.0, HOVER);
+            self.fill(Area::new(x - 8.0, y - 3.0, w + 16.0, 36.0), 9.0, c.hover);
         }
-        self.text(label, x, y + 20.0, Style::new(14.5, true, TEXT));
+        self.text(label, x, y + 20.0, Style::new(14.5, true, c.text));
         let tx = x + w - 52.0;
         self.fill(
             Area::new(tx, y + 1.0, 52.0, 28.0),
             14.0,
-            if on { ACCENT } else { LINE },
+            if on { c.accent } else { c.line },
         );
         let knob = if on { tx + 38.0 } else { tx + 14.0 };
-        self.circle(knob, y + 15.0, 11.0, TEXT);
+        self.circle(knob, y + 15.0, 11.0, WHITE);
         self.targets.push((row, target));
     }
 }
 
 pub struct Panel {
     pub view: View,
+    pub tab: Tab,
+    pub part: Part,
     pub status: PanelStatus,
     pub settings: PanelSettings,
     bold: Option<FontArc>,
@@ -623,23 +940,8 @@ pub struct Panel {
     targets: Vec<(Area, Target)>,
     hover: Option<Target>,
     pressed: Option<Target>,
-}
-
-pub fn memory_label(mb: u32) -> String {
-    if mb >= 1024 && mb.is_multiple_of(1024) {
-        format!("{} GB", mb / 1024)
-    } else {
-        format!("{mb} MB")
-    }
-}
-
-pub fn seconds_label(ms: u64) -> String {
-    let s = ms as f64 / 1000.0;
-    if (s * 10.0).fract() == 0.0 {
-        format!("{s:.1} s")
-    } else {
-        format!("{s:.2} s")
-    }
+    slider: Option<Area>,
+    sliding: Option<u32>,
 }
 
 impl Panel {
@@ -650,6 +952,8 @@ impl Panel {
             } else {
                 View::Open
             },
+            tab: Tab::Engine,
+            part: Part::Background,
             status,
             settings,
             bold: load_font("sans-serif:bold"),
@@ -657,6 +961,8 @@ impl Panel {
             targets: Vec::new(),
             hover: None,
             pressed: None,
+            slider: None,
+            sliding: None,
         }
     }
 
@@ -664,7 +970,7 @@ impl Panel {
         match self.view {
             View::Folded => (172, 48),
             View::Open => (WIDTH as u32, 430),
-            View::Settings => (WIDTH as u32, 578),
+            View::Settings => (WIDTH as u32, 520),
         }
     }
 
@@ -691,20 +997,53 @@ impl Panel {
     }
 
     pub fn over_target(&self) -> bool {
-        self.hover.is_some()
+        self.hover.is_some_and(|t| t != Target::Open)
     }
 
     pub fn leave(&mut self) -> bool {
-        self.pressed = None;
         self.hover.take().is_some()
     }
 
-    pub fn press(&mut self, x: f64, y: f64) {
-        self.pressed = self.target_at(x, y);
+    pub fn press(&mut self, x: f64, y: f64) -> Press {
+        let target = self.target_at(x, y);
+        self.pressed = target;
+        match target {
+            None | Some(Target::Open) => Press::Handle,
+            Some(Target::Slider) => {
+                self.slide(x);
+                Press::Slider
+            }
+            Some(_) => Press::Button,
+        }
+    }
+
+    pub fn cancel_press(&mut self) {
+        self.pressed = None;
+        self.sliding = None;
+    }
+
+    pub fn slide(&mut self, x: f64) -> bool {
+        let (Some(Target::Slider), Some(track)) = (self.pressed, self.slider) else {
+            return false;
+        };
+        let t = ((x as f32 - track.x) / track.w).clamp(0.0, 1.0);
+        let index = (t * ELO_STEPS as f32).round() as usize;
+        let elo = index_elo(index);
+        let changed = self.sliding != Some(elo);
+        self.sliding = Some(elo);
+        changed
     }
 
     pub fn release(&mut self, x: f64, y: f64) -> Option<PanelAction> {
         let pressed = self.pressed.take();
+        if pressed == Some(Target::Slider) {
+            let elo = self.sliding.take().unwrap_or(self.settings.elo);
+            if elo == self.settings.elo {
+                return None;
+            }
+            self.settings.elo = elo;
+            return Some(PanelAction::Setting(Setting::Elo(elo)));
+        }
         let target = self.target_at(x, y)?;
         if pressed != Some(target) {
             return None;
@@ -723,6 +1062,15 @@ impl Panel {
                 self.view = View::Settings;
                 None
             }
+            Target::Tab(tab) => {
+                self.tab = tab;
+                None
+            }
+            Target::Part(part) => {
+                self.part = part;
+                None
+            }
+            Target::Slider => None,
             Target::Act(action) => {
                 if let PanelAction::Setting(setting) = action {
                     self.apply(setting);
@@ -732,16 +1080,25 @@ impl Panel {
         }
     }
 
-    fn apply(&mut self, setting: Setting) {
+    pub fn apply(&mut self, setting: Setting) {
         let s = &mut self.settings;
         match setting {
             Setting::ThinkMs(v) => s.think_ms = v,
             Setting::Threads(v) => s.threads = v,
             Setting::HashMb(v) => s.hash_mb = v,
-            Setting::Color(v) => s.color = v,
-            Setting::Corner(v) => s.corner = v,
+            Setting::Elo(v) => s.elo = v,
+            Setting::Colors(v) => s.colors = v,
             Setting::Badge(v) => s.badge = v,
             Setting::StartFolded(v) => s.start_folded = v,
+            Setting::Place {
+                position,
+                right,
+                bottom,
+            } => {
+                s.position = position;
+                s.right = right;
+                s.bottom = bottom;
+            }
         }
     }
 
@@ -751,13 +1108,16 @@ impl Panel {
             (w as f32 * scale).ceil() as u32,
             (h as f32 * scale).ceil() as u32,
         )?;
+        let bold = self.bold.clone();
+        let regular = self.regular.clone();
         let mut ui = Ui {
             pixmap,
             scale,
-            bold: self.bold.as_ref(),
-            regular: self.regular.as_ref(),
+            bold: bold.as_ref(),
+            regular: regular.as_ref(),
             hover: self.hover,
             targets: Vec::new(),
+            c: shades(&self.settings.colors),
         };
         let full = Area::new(1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0);
         let radius = if self.view == View::Folded {
@@ -765,8 +1125,10 @@ impl Panel {
         } else {
             18.0
         };
-        ui.fill(full, radius, BG);
-        ui.frame(full, radius, LINE, 1.5);
+        let (bg, line) = (ui.c.bg, ui.c.line);
+        ui.fill(full, radius, bg);
+        ui.frame(full, radius, line, 1.5);
+        self.slider = None;
         match self.view {
             View::Folded => self.draw_folded(&mut ui, w as f32),
             View::Open => self.draw_open(&mut ui),
@@ -776,22 +1138,23 @@ impl Panel {
         Some(ui.pixmap)
     }
 
-    fn health_color(&self) -> [u8; 3] {
+    fn health_color(&self, c: &Shades) -> [u8; 3] {
         match self.status.health {
             Health::Good => GREEN,
             Health::Busy => ORANGE,
             Health::Bad => RED,
-            Health::Off => DIM,
+            Health::Off => c.dim,
         }
     }
 
     fn draw_folded(&self, ui: &mut Ui, w: f32) {
+        let c = ui.c;
         let all = Area::new(0.0, 0.0, w, 48.0);
         if ui.hovered(Target::Open) {
-            ui.fill(Area::new(1.0, 1.0, w - 2.0, 46.0), 23.0, HOVER);
+            ui.fill(Area::new(1.0, 1.0, w - 2.0, 46.0), 23.0, c.hover);
         }
         ui.logo(25.0, 24.0);
-        ui.circle(53.0, 24.0, 5.0, self.health_color());
+        ui.circle(53.0, 24.0, 5.0, self.health_color(&c));
         let short = match (&self.status.label, self.status.health) {
             (Some(label), _) if self.status.my_turn => label.clone(),
             (_, Health::Off) => "Stopped".to_string(),
@@ -799,18 +1162,20 @@ impl Panel {
             (_, Health::Busy) => "Looking".to_string(),
             (_, Health::Good) => "Ready".to_string(),
         };
-        ui.text(&short, 65.0, 30.5, Style::new(17.0, true, TEXT));
-        ui.icon(Icon::Down, w - 24.0, 24.0, DIM);
+        ui.text(&short, 65.0, 30.5, Style::new(17.0, true, c.text));
+        ui.icon(Icon::Down, w - 24.0, 24.0, c.dim);
         ui.targets.push((all, Target::Open));
     }
 
     fn header(&self, ui: &mut Ui, title: &str) {
+        let text = ui.c.text;
         ui.logo(32.0, 32.0);
-        ui.text(title, 56.0, 38.5, Style::new(19.0, true, TEXT));
+        ui.text(title, 56.0, 38.5, Style::new(19.0, true, text));
     }
 
     fn draw_open(&self, ui: &mut Ui) {
         let w = WIDTH;
+        let c = ui.c;
         self.header(ui, "Rusty-chess");
         ui.icon_button(
             Area::new(w - 88.0, 14.0, 36.0, 36.0),
@@ -823,14 +1188,19 @@ impl Panel {
             Target::Fold,
         );
         let card = Area::new(16.0, 62.0, w - 32.0, 92.0);
-        ui.fill(card, 14.0, CARD);
-        ui.circle(34.0, 83.0, 6.0, self.health_color());
-        ui.text(&self.status.state, 48.0, 89.0, Style::new(15.0, true, TEXT));
+        ui.fill(card, 14.0, c.card);
+        ui.circle(34.0, 83.0, 6.0, self.health_color(&c));
+        ui.text(
+            &self.status.state,
+            48.0,
+            89.0,
+            Style::new(15.0, true, c.text),
+        );
         let shows_score = self.status.label.is_some() && self.status.my_turn;
         let max_line = if shows_score { w - 140.0 } else { w - 64.0 };
-        let small = Style::new(13.0, false, DIM);
+        let small = Style::new(13.0, false, c.dim);
         if let Some(notice) = &self.status.notice {
-            let style = Style::new(13.0, false, ACCENT);
+            let style = Style::new(13.0, false, c.accent);
             let (first, second) = ui.wrap(notice, style, max_line);
             ui.text(&first, 32.0, 114.0, style);
             if let Some(second) = second {
@@ -855,7 +1225,12 @@ impl Panel {
             if let Some(best) = &self.status.best
                 && self.status.my_turn
             {
-                let best = ui.fit(&format!("Best: {best}"), small, max_line);
+                let word = if self.settings.elo == 0 {
+                    "Best"
+                } else {
+                    "Suggested"
+                };
+                let best = ui.fit(&format!("{word}: {best}"), small, max_line);
                 ui.text(&best, 32.0, 138.0, small);
             }
         }
@@ -866,7 +1241,7 @@ impl Panel {
                 label,
                 w - 32.0,
                 124.0,
-                Style::new(30.0, true, TEXT).align(Align::Right),
+                Style::new(30.0, true, c.text).align(Align::Right),
             );
         }
         let bw = (w - 32.0 - 10.0) / 2.0;
@@ -934,30 +1309,106 @@ impl Panel {
             Target::ShowSettings,
             false,
         );
-        let small = Style::new(12.5, false, DIM);
+        let small = Style::new(12.5, false, c.dim);
         let board = match self.status.board {
             Some(px) => format!("Board: {px} px"),
             None => "Board: not found yet".to_string(),
         };
         ui.text(&board, 18.0, 370.0, small);
-        ui.text(
-            &format!("Stockfish: {}", self.status.engine),
-            18.0,
-            390.0,
+        let engine = ui.fit(
+            &format!(
+                "Stockfish: {} · {}",
+                elo_label(self.settings.elo),
+                self.status.engine
+            ),
             small,
+            w - 36.0,
         );
+        ui.text(&engine, 18.0, 390.0, small);
         ui.text("Hotkeys: SUPER + 6 to 0", 18.0, 410.0, small);
     }
 
-    fn draw_settings(&self, ui: &mut Ui) {
+    fn draw_settings(&mut self, ui: &mut Ui) {
         let w = WIDTH;
+        let c = ui.c;
         ui.icon_button(Area::new(12.0, 14.0, 36.0, 36.0), Icon::Back, Target::Back);
-        ui.text("Settings", 56.0, 38.5, Style::new(19.0, true, TEXT));
+        ui.text("Settings", 56.0, 38.5, Style::new(19.0, true, c.text));
+        let tabs = vec![
+            (
+                "Engine".to_string(),
+                Target::Tab(Tab::Engine),
+                self.tab == Tab::Engine,
+            ),
+            (
+                "Colours".to_string(),
+                Target::Tab(Tab::Colours),
+                self.tab == Tab::Colours,
+            ),
+            (
+                "Panel".to_string(),
+                Target::Tab(Tab::Panel),
+                self.tab == Tab::Panel,
+            ),
+        ];
+        ui.segmented(20.0, 62.0, w - 40.0, &tabs);
+        match self.tab {
+            Tab::Engine => self.draw_engine_tab(ui),
+            Tab::Colours => self.draw_colours_tab(ui),
+            Tab::Panel => self.draw_panel_tab(ui),
+        }
+    }
+
+    fn draw_engine_tab(&mut self, ui: &mut Ui) {
+        let w = WIDTH;
+        let c = ui.c;
         let x = 20.0;
         let cw = w - 40.0;
-        let label = Style::new(14.5, true, TEXT);
-        let s = &self.settings;
-        ui.text("Think time", x, 82.0, label);
+        let label = Style::new(14.5, true, c.text);
+        let s = self.settings.clone();
+        let elo = self.sliding.unwrap_or(s.elo);
+        ui.text("Strength", x, 128.0, label);
+        ui.text(
+            &elo_label(elo),
+            x + cw,
+            128.0,
+            Style::new(14.5, true, c.accent).align(Align::Right),
+        );
+        let track = Area::new(x + 10.0, 140.0, cw - 20.0, 30.0);
+        let t = elo_index(elo) as f32 / ELO_STEPS as f32;
+        let ty = track.y + track.h / 2.0;
+        ui.fill(Area::new(track.x, ty - 3.0, track.w, 6.0), 3.0, c.line);
+        ui.fill(
+            Area::new(track.x, ty - 3.0, track.w * t, 6.0),
+            3.0,
+            c.accent,
+        );
+        let knob = track.x + track.w * t;
+        if ui.hovered(Target::Slider) || self.sliding.is_some() {
+            ui.circle(knob, ty, 14.0, c.hover);
+        }
+        ui.circle(knob, ty, 10.0, WHITE);
+        ui.ring(knob, ty, 10.0, c.accent, 2.0);
+        ui.targets.push((
+            Area::new(track.x - 12.0, track.y, track.w + 24.0, track.h),
+            Target::Slider,
+        ));
+        self.slider = Some(track);
+        let tiny = Style::new(11.5, false, c.dim);
+        ui.text("600", track.x, 186.0, tiny.align(Align::Center));
+        ui.text(
+            "1320",
+            track.x + track.w * (7.2 / ELO_STEPS as f32),
+            186.0,
+            tiny.align(Align::Center),
+        );
+        ui.text(
+            "2000",
+            track.x + track.w * (14.0 / ELO_STEPS as f32),
+            186.0,
+            tiny.align(Align::Center),
+        );
+        ui.text("Max", track.x + track.w, 186.0, tiny.align(Align::Center));
+        ui.text("Think time", x, 220.0, label);
         let think: Vec<(String, Target, bool)> = THINK_TIMES
             .iter()
             .map(|&ms| {
@@ -968,8 +1419,8 @@ impl Panel {
                 )
             })
             .collect();
-        ui.segmented(x, 92.0, cw, &think);
-        ui.text("Stockfish threads", x, 150.0, label);
+        ui.segmented(x, 230.0, cw, &think);
+        ui.text("Stockfish threads", x, 288.0, label);
         let threads: Vec<(String, Target, bool)> = THREAD_CHOICES
             .iter()
             .filter(|&&t| t == 0 || t <= s.cpus)
@@ -985,8 +1436,8 @@ impl Panel {
                 )
             })
             .collect();
-        ui.segmented(x, 160.0, cw, &threads);
-        ui.text("Stockfish memory", x, 218.0, label);
+        ui.segmented(x, 298.0, cw, &threads);
+        ui.text("Stockfish memory", x, 356.0, label);
         let memory: Vec<(String, Target, bool)> = MEMORY_CHOICES
             .iter()
             .map(|&m| {
@@ -1001,38 +1452,116 @@ impl Panel {
                 )
             })
             .collect();
-        ui.segmented(x, 228.0, cw, &memory);
-        ui.text("Hint colour", x, 286.0, label);
-        for (i, color) in HINT_COLORS.iter().enumerate() {
-            let cx = x + 18.0 + i as f32 * 46.0;
-            let cy = 314.0;
-            let target = Target::Act(PanelAction::Setting(Setting::Color(*color)));
-            if s.color == *color {
-                ui.ring(cx, cy, 17.5, TEXT, 2.5);
+        ui.segmented(x, 366.0, cw, &memory);
+        let note = Style::new(12.0, false, c.dim);
+        ui.text(
+            "Below 1320 Elo the level is approximate: weaker",
+            x,
+            430.0,
+            note,
+        );
+        ui.text(
+            "levels pick a worse move more often on purpose.",
+            x,
+            448.0,
+            note,
+        );
+    }
+
+    fn draw_colours_tab(&self, ui: &mut Ui) {
+        let w = WIDTH;
+        let c = ui.c;
+        let x = 20.0;
+        let cw = w - 40.0;
+        let label = Style::new(14.5, true, c.text);
+        let current = self.settings.colors;
+        ui.text("Themes", x, 128.0, label);
+        let chip_w = (cw - 3.0 * 8.0) / 4.0;
+        for (i, (name, colors)) in THEMES.iter().enumerate() {
+            let (col, row) = (i % 4, i / 4);
+            let area = Area::new(
+                x + col as f32 * (chip_w + 8.0),
+                138.0 + row as f32 * 54.0,
+                chip_w,
+                46.0,
+            );
+            let target = Target::Act(PanelAction::Setting(Setting::Colors(*colors)));
+            ui.fill(area, 10.0, colors.background);
+            ui.fill(
+                Area::new(area.x + 6.0, area.y + 6.0, area.w - 12.0, 12.0),
+                4.0,
+                colors.buttons,
+            );
+            ui.circle(area.x + area.w - 14.0, area.y + 12.0, 4.5, colors.highlight);
+            ui.text(
+                name,
+                area.x + 7.0,
+                area.y + 38.0,
+                Style::new(11.5, true, colors.text),
+            );
+            if current == *colors {
+                ui.frame(area, 10.0, c.accent, 2.5);
             } else if ui.hovered(target) {
-                ui.ring(cx, cy, 17.5, DIM, 2.0);
+                ui.frame(area, 10.0, c.dim, 1.5);
+            } else {
+                ui.frame(area, 10.0, c.line, 1.0);
             }
-            ui.circle(cx, cy, 14.0, *color);
-            ui.targets
-                .push((Area::new(cx - 18.0, cy - 18.0, 36.0, 36.0), target));
+            ui.targets.push((area, target));
         }
-        ui.text("Panel corner", x, 362.0, label);
-        let corners = vec![
-            (
-                "Top right".to_string(),
-                Target::Act(PanelAction::Setting(Setting::Corner(Corner::TopRight))),
-                s.corner == Corner::TopRight,
-            ),
-            (
-                "Bottom right".to_string(),
-                Target::Act(PanelAction::Setting(Setting::Corner(Corner::BottomRight))),
-                s.corner == Corner::BottomRight,
-            ),
-        ];
-        ui.segmented(x, 372.0, cw, &corners);
+        ui.text("Change one part", x, 268.0, label);
+        let parts: Vec<(String, Target, bool)> = PARTS
+            .iter()
+            .map(|(part, name)| (name.to_string(), Target::Part(*part), self.part == *part))
+            .collect();
+        ui.segmented(x, 278.0, cw, &parts);
+        let swatch = 30.0;
+        let gap = (cw - 8.0 * swatch) / 7.0;
+        let chosen = current.get(self.part);
+        for (i, color) in PALETTE.iter().enumerate() {
+            let (col, row) = (i % 8, i / 8);
+            let sx = x + col as f32 * (swatch + gap);
+            let sy = 326.0 + row as f32 * 40.0;
+            let area = Area::new(sx, sy, swatch, swatch);
+            let target = Target::Act(PanelAction::Setting(Setting::Colors(
+                current.with(self.part, *color),
+            )));
+            ui.fill(area, 8.0, *color);
+            if chosen == *color {
+                ui.frame(
+                    Area::new(sx - 3.5, sy - 3.5, swatch + 7.0, swatch + 7.0),
+                    10.0,
+                    c.text,
+                    2.5,
+                );
+            } else if ui.hovered(target) {
+                ui.frame(
+                    Area::new(sx - 3.0, sy - 3.0, swatch + 6.0, swatch + 6.0),
+                    10.0,
+                    c.dim,
+                    1.5,
+                );
+            } else {
+                ui.frame(area, 8.0, c.line, 1.0);
+            }
+            ui.targets.push((area, target));
+        }
+        ui.text(
+            "Pick a theme, then change any part you like.",
+            x,
+            500.0,
+            Style::new(12.0, false, c.dim),
+        );
+    }
+
+    fn draw_panel_tab(&self, ui: &mut Ui) {
+        let w = WIDTH;
+        let c = ui.c;
+        let x = 20.0;
+        let cw = w - 40.0;
+        let s = &self.settings;
         ui.toggle(
             x,
-            420.0,
+            122.0,
             cw,
             "Show the score badge",
             s.badge,
@@ -1040,15 +1569,45 @@ impl Panel {
         );
         ui.toggle(
             x,
-            460.0,
+            164.0,
             cw,
             "Start folded",
             s.start_folded,
             Target::Act(PanelAction::Setting(Setting::StartFolded(!s.start_folded))),
         );
-        let quit = Area::new(x, 504.0, cw, 40.0);
+        let home = Area::new(x, 214.0, cw, 40.0);
+        let target = Target::Act(PanelAction::Setting(Setting::Place {
+            position: HOME_POSITION,
+            right: true,
+            bottom: false,
+        }));
+        ui.fill(
+            home,
+            11.0,
+            if ui.hovered(target) { c.hover } else { c.card },
+        );
+        ui.text(
+            "Put the panel back in the top right",
+            home.x + home.w / 2.0,
+            home.y + 26.0,
+            Style::new(14.0, true, c.text).align(Align::Center),
+        );
+        ui.targets.push((home, target));
+        let note = Style::new(12.5, false, c.dim);
+        ui.text("To move the panel, hold an empty spot", x, 284.0, note);
+        ui.text(
+            "(or the folded button) and drag it anywhere.",
+            x,
+            302.0,
+            note,
+        );
+        let quit = Area::new(x, 420.0, cw, 40.0);
         let target = Target::Act(PanelAction::Command(Command::Quit));
-        ui.fill(quit, 11.0, if ui.hovered(target) { HOVER } else { CARD });
+        ui.fill(
+            quit,
+            11.0,
+            if ui.hovered(target) { c.hover } else { c.card },
+        );
         ui.frame(quit, 11.0, RED, 1.5);
         ui.text(
             "Quit chess-helper",
@@ -1060,8 +1619,8 @@ impl Panel {
         ui.text(
             "Saved in ~/.config/chess-helper/config.toml",
             w / 2.0,
-            564.0,
-            Style::new(11.5, false, DIM).align(Align::Center),
+            500.0,
+            Style::new(11.5, false, c.dim).align(Align::Center),
         );
     }
 }
@@ -1075,13 +1634,16 @@ mod tests {
             think_ms: 500,
             threads: 0,
             hash_mb: 0,
+            elo: 0,
             auto_threads: 14,
             auto_hash_mb: 1024,
             cpus: 16,
-            color: HINT_COLORS[0],
-            corner: Corner::TopRight,
+            colors: THEMES[0].1,
             badge: true,
             start_folded: true,
+            position: HOME_POSITION,
+            right: true,
+            bottom: false,
         }
     }
 
@@ -1102,6 +1664,13 @@ mod tests {
         let (x, y) = center_of(panel, target);
         panel.press(x, y);
         panel.release(x, y)
+    }
+
+    fn settings_panel(tab: Tab) -> Panel {
+        let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
+        panel.view = View::Settings;
+        panel.tab = tab;
+        panel
     }
 
     #[test]
@@ -1143,33 +1712,90 @@ mod tests {
     }
 
     #[test]
-    fn settings_change_and_are_shown() {
+    fn empty_spots_and_the_folded_button_can_be_dragged() {
         let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
+        panel.render(1.0);
+        assert_eq!(panel.press(30.0, 24.0), Press::Handle);
+        panel.cancel_press();
         panel.view = View::Open;
-        click(&mut panel, Target::ShowSettings);
-        assert_eq!(panel.view, View::Settings);
+        panel.render(1.0);
+        assert_eq!(panel.press(200.0, 30.0), Press::Handle);
+        panel.cancel_press();
+        let (x, y) = center_of(&panel, Target::Act(PanelAction::Command(Command::Resync)));
+        assert_eq!(panel.press(x, y), Press::Button);
+    }
+
+    #[test]
+    fn engine_tab_sets_strength_with_the_slider() {
+        let mut panel = settings_panel(Tab::Engine);
+        panel.render(1.0);
+        let track = panel.slider.expect("slider");
+        let y = (track.y + track.h / 2.0) as f64;
+        assert_eq!(panel.press(track.x as f64, y), Press::Slider);
+        assert!(panel.slide((track.x + track.w * (9.0 / ELO_STEPS as f32)) as f64));
+        assert_eq!(
+            panel.release(0.0, 0.0),
+            Some(PanelAction::Setting(Setting::Elo(1500)))
+        );
+        assert_eq!(panel.settings.elo, 1500);
+        panel.press((track.x + track.w) as f64, y);
+        assert_eq!(
+            panel.release(0.0, 0.0),
+            Some(PanelAction::Setting(Setting::Elo(0)))
+        );
+        assert_eq!(elo_label(0), "Max");
+        assert_eq!(elo_label(800), "≈ 800 Elo");
+        assert_eq!(elo_label(2000), "2000 Elo");
         let four = Target::Act(PanelAction::Setting(Setting::Threads(4)));
         assert_eq!(
             click(&mut panel, four),
             Some(PanelAction::Setting(Setting::Threads(4)))
         );
         assert_eq!(panel.settings.threads, 4);
+    }
+
+    #[test]
+    fn colours_tab_applies_themes_and_single_parts() {
+        let mut panel = settings_panel(Tab::Colours);
+        let rose = THEMES[4].1;
+        let target = Target::Act(PanelAction::Setting(Setting::Colors(rose)));
+        assert_eq!(
+            click(&mut panel, target),
+            Some(PanelAction::Setting(Setting::Colors(rose)))
+        );
+        assert_eq!(panel.settings.colors, rose);
+        click(&mut panel, Target::Part(Part::Hints));
+        assert_eq!(panel.part, Part::Hints);
+        let green = PALETTE[17];
+        let target = Target::Act(PanelAction::Setting(Setting::Colors(
+            rose.with(Part::Hints, green),
+        )));
+        click(&mut panel, target);
+        assert_eq!(panel.settings.colors.hints, green);
+        assert_eq!(panel.settings.colors.background, rose.background);
+    }
+
+    #[test]
+    fn panel_tab_toggles_and_goes_home() {
+        let mut panel = settings_panel(Tab::Panel);
+        panel.settings.right = false;
+        panel.settings.position = [400, 300];
         let badge = Target::Act(PanelAction::Setting(Setting::Badge(false)));
         assert_eq!(
             click(&mut panel, badge),
             Some(PanelAction::Setting(Setting::Badge(false)))
         );
         assert!(!panel.settings.badge);
-        panel.render(1.0);
-        assert!(
-            panel
-                .targets
-                .iter()
-                .any(|(_, t)| *t == Target::Act(PanelAction::Setting(Setting::Badge(true))))
-        );
-        let bottom = Target::Act(PanelAction::Setting(Setting::Corner(Corner::BottomRight)));
-        click(&mut panel, bottom);
-        assert_eq!(panel.settings.corner, Corner::BottomRight);
+        let home = Target::Act(PanelAction::Setting(Setting::Place {
+            position: HOME_POSITION,
+            right: true,
+            bottom: false,
+        }));
+        click(&mut panel, home);
+        assert_eq!(panel.settings.position, HOME_POSITION);
+        assert!(panel.settings.right);
+        click(&mut panel, Target::Tab(Tab::Engine));
+        assert_eq!(panel.tab, Tab::Engine);
         click(&mut panel, Target::Back);
         assert_eq!(panel.view, View::Open);
     }
@@ -1182,6 +1808,14 @@ mod tests {
         let (x, y) = center_of(&panel, Target::Act(PanelAction::Command(Command::Resync)));
         panel.press(x, y);
         assert_eq!(panel.release(x, y + 60.0), None);
+    }
+
+    #[test]
+    fn readable_text_on_any_accent() {
+        let light = shades(&THEMES[7].1);
+        assert_eq!(light.on_accent, INK);
+        let dark = shades(&THEMES[2].1.with(Part::Highlight, [30, 58, 138]));
+        assert_eq!(dark.on_accent, WHITE);
     }
 
     #[test]
@@ -1202,8 +1836,9 @@ mod tests {
             regular: panel.regular.as_ref(),
             hover: None,
             targets: Vec::new(),
+            c: shades(&THEMES[0].1),
         };
-        let style = Style::new(13.0, false, DIM);
+        let style = Style::new(13.0, false, WHITE);
         let (first, second) = ui.wrap(
             "one two three four five six seven eight nine ten",
             style,
@@ -1218,16 +1853,26 @@ mod tests {
     }
 
     #[test]
-    fn renders_every_view_at_any_scale() {
+    fn renders_every_view_and_tab_at_any_scale() {
         let mut panel = Panel::new(settings(), PanelStatus::starting(Side::Black));
-        for view in [View::Folded, View::Open, View::Settings] {
+        for (view, tab) in [
+            (View::Folded, Tab::Engine),
+            (View::Open, Tab::Engine),
+            (View::Settings, Tab::Engine),
+            (View::Settings, Tab::Colours),
+            (View::Settings, Tab::Panel),
+        ] {
             panel.view = view;
-            for scale in [1.0, 2.0] {
-                let pixmap = panel.render(scale).expect("pixmap");
-                let (w, h) = panel.size();
-                assert_eq!(pixmap.width(), (w as f32 * scale) as u32);
-                assert_eq!(pixmap.height(), (h as f32 * scale) as u32);
-                assert!(pixmap.pixels().iter().any(|p| p.alpha() == 255));
+            panel.tab = tab;
+            for (_, colors) in THEMES {
+                panel.settings.colors = colors;
+                for scale in [1.0, 2.0] {
+                    let pixmap = panel.render(scale).expect("pixmap");
+                    let (w, h) = panel.size();
+                    assert_eq!(pixmap.width(), (w as f32 * scale) as u32);
+                    assert_eq!(pixmap.height(), (h as f32 * scale) as u32);
+                    assert!(pixmap.pixels().iter().any(|p| p.alpha() == 255));
+                }
             }
         }
     }
