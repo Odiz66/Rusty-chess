@@ -1,5 +1,4 @@
-use crate::coach::{Class, MoveReview};
-use crate::config::{Config, EngineConfig, HintLevel, Side};
+use crate::config::{Config, EngineConfig, Side};
 use crate::engine::Stats;
 use crate::ipc::Command;
 use crate::overlay::{load_font, rounded_rect, solid};
@@ -32,7 +31,7 @@ const WIDTH: f32 = 380.0;
 
 const STRIP: f32 = 44.0;
 
-const FOLDED_HEIGHT: u32 = 224;
+const FOLDED: (u32, u32) = (172, 48);
 
 const SETTINGS_HEIGHT: u32 = 560;
 
@@ -255,14 +254,6 @@ pub struct TopLine {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum ThreatInfo {
-    Looking,
-    Waiting,
-    Nothing,
-    Move(String),
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct PanelStatus {
     pub health: Health,
     pub state: String,
@@ -281,10 +272,6 @@ pub struct PanelStatus {
     pub wdl: Option<[u32; 3]>,
     pub graph: Vec<f32>,
     pub stats: Option<Stats>,
-    pub review: Option<MoveReview>,
-    pub threat: ThreatInfo,
-    pub show_threat: bool,
-    pub accuracy: [Option<f32>; 2],
     pub board: Option<u32>,
     pub fps: Option<u32>,
     pub engine: String,
@@ -311,10 +298,6 @@ impl PanelStatus {
             wdl: None,
             graph: Vec::new(),
             stats: None,
-            review: None,
-            threat: ThreatInfo::Waiting,
-            show_threat: false,
-            accuracy: [None, None],
             board: None,
             fps: None,
             engine: String::new(),
@@ -334,7 +317,6 @@ pub enum Setting {
     StartFolded(bool),
     Lines(u32),
     Arrows(bool),
-    Hints(HintLevel),
     Place {
         position: [i32; 2],
         right: bool,
@@ -359,14 +341,9 @@ pub enum View {
 pub enum Page {
     Play,
     Analysis,
-    Coach,
 }
 
-const PAGES: [(Page, &str); 3] = [
-    (Page::Play, "Rusty-chess"),
-    (Page::Analysis, "Analysis"),
-    (Page::Coach, "Coach"),
-];
+const PAGES: [(Page, &str); 2] = [(Page::Play, "Rusty-chess"), (Page::Analysis, "Analysis")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
@@ -382,7 +359,6 @@ enum Target {
     ShowSettings,
     Back,
     Page(Page),
-    Why,
     Tab(Tab),
     Part(Part),
     Slider,
@@ -403,7 +379,6 @@ pub struct PanelSettings {
     pub start_folded: bool,
     pub lines: u32,
     pub arrows: bool,
-    pub hint_level: HintLevel,
     pub position: [i32; 2],
     pub right: bool,
     pub bottom: bool,
@@ -438,10 +413,6 @@ impl PanelSettings {
             start_folded: panel.start_folded,
             lines: config.engine.lines.clamp(1, MAX_LINES),
             arrows: config.overlay.arrows,
-            hint_level: match config.overlay.hints {
-                HintLevel::Off => HintLevel::Full,
-                level => level,
-            },
             position: panel.position,
             right: panel.right,
             bottom: panel.bottom,
@@ -504,17 +475,6 @@ pub fn hash_label(permille: u32) -> String {
 
 fn page_height(lines: u32) -> u32 {
     550 + LINE_ROW as u32 * (lines.clamp(1, MAX_LINES) - 1)
-}
-
-fn class_color(class: Class) -> [u8; 3] {
-    match class {
-        Class::Best => [80, 200, 120],
-        Class::Excellent => [96, 186, 140],
-        Class::Good => [150, 182, 158],
-        Class::Inaccuracy => [240, 184, 74],
-        Class::Mistake => [255, 140, 60],
-        Class::Blunder => [235, 80, 80],
-    }
 }
 
 pub fn seconds_label(ms: u64) -> String {
@@ -642,9 +602,6 @@ enum Icon {
     Lines,
     Copy,
     Arrow,
-    Question,
-    Warning,
-    Check,
 }
 
 struct Ui<'a> {
@@ -1006,33 +963,6 @@ impl Ui<'_> {
                     w,
                 );
             }
-            Icon::Question => {
-                self.ring(cx, cy, 9.0, color, w);
-                let mut pb = PathBuilder::new();
-                pb.move_to(cx - 3.2, cy - 2.6);
-                pb.quad_to(cx - 3.0, cy - 6.0, cx, cy - 6.0);
-                pb.quad_to(cx + 3.4, cy - 6.0, cx + 3.4, cy - 3.0);
-                pb.quad_to(cx + 3.4, cy - 0.8, cx + 0.8, cy + 0.4);
-                pb.line_to(cx, cy + 1.0);
-                pb.line_to(cx, cy + 2.4);
-                self.path_stroke(pb, color, w);
-                self.circle(cx, cy + 5.6, 1.4, color);
-            }
-            Icon::Warning => {
-                let mut pb = PathBuilder::new();
-                pb.move_to(cx, cy - 9.0);
-                pb.line_to(cx + 10.0, cy + 8.0);
-                pb.line_to(cx - 10.0, cy + 8.0);
-                pb.close();
-                self.path_stroke(pb, color, w);
-                self.line(&[(cx, cy - 3.0), (cx, cy + 2.0)], color, w);
-                self.circle(cx, cy + 5.2, 1.3, color);
-            }
-            Icon::Check => self.line(
-                &[(cx - 7.0, cy), (cx - 2.0, cy + 5.0), (cx + 7.0, cy - 5.0)],
-                color,
-                w,
-            ),
         }
     }
 
@@ -1077,32 +1007,6 @@ impl Ui<'_> {
             self.text(&letter, caret, baseline, style);
             caret += self.width_of(&letter, style) + 1.2;
         }
-    }
-
-    fn pill(&mut self, right: f32, cy: f32, text: &str, dot: [u8; 3]) -> f32 {
-        let style = Style::new(13.0, true, self.c.text);
-        let w = self.width_of(text, style) + 34.0;
-        let area = Area::new(right - w, cy - 15.0, w, 30.0);
-        let card = self.c.card;
-        self.fill(area, 15.0, card);
-        self.circle(area.x + 15.0, cy, 4.5, dot);
-        self.text(text, area.x + 25.0, cy + 4.5, style);
-        area.x
-    }
-
-    fn square_button(&mut self, area: Area, icon: Icon, target: Target, active: bool) {
-        let hover = self.hovered(target);
-        let c = self.c;
-        let fill = match (active, hover) {
-            (true, true) => c.accent_hover,
-            (true, false) => c.accent,
-            (false, true) => c.hover,
-            (false, false) => c.card,
-        };
-        let ink = if active { c.on_accent } else { c.text };
-        self.fill(area, 12.0, fill);
-        self.icon(icon, area.x + area.w / 2.0, area.y + area.h / 2.0, ink);
-        self.targets.push((area, target));
     }
 
     fn icon_button(&mut self, area: Area, icon: Icon, target: Target) {
@@ -1180,7 +1084,6 @@ pub struct Panel {
     pub page: Page,
     pub tab: Tab,
     pub part: Part,
-    pub why: bool,
     pub status: PanelStatus,
     pub settings: PanelSettings,
     bold: Option<FontArc>,
@@ -1204,7 +1107,6 @@ impl Panel {
             page: Page::Play,
             tab: Tab::Engine,
             part: Part::Background,
-            why: false,
             status,
             settings,
             bold: load_font("sans-serif:bold"),
@@ -1238,7 +1140,7 @@ impl Panel {
 
     pub fn size(&self) -> (u32, u32) {
         match self.view {
-            View::Folded => (WIDTH as u32, FOLDED_HEIGHT),
+            View::Folded => FOLDED,
             View::Open => (WIDTH as u32, page_height(self.settings.lines)),
             View::Settings => (WIDTH as u32, SETTINGS_HEIGHT),
         }
@@ -1337,10 +1239,6 @@ impl Panel {
                 self.view = View::Open;
                 None
             }
-            Target::Why => {
-                self.why = !self.why;
-                None
-            }
             Target::Tab(tab) => {
                 self.tab = tab;
                 None
@@ -1371,8 +1269,6 @@ impl Panel {
             Setting::StartFolded(v) => s.start_folded = v,
             Setting::Lines(v) => s.lines = v.clamp(1, MAX_LINES),
             Setting::Arrows(v) => s.arrows = v,
-            Setting::Hints(HintLevel::Off) => {}
-            Setting::Hints(level) => s.hint_level = level,
             Setting::Place {
                 position,
                 right,
@@ -1403,18 +1299,21 @@ impl Panel {
             c: shades(&self.settings.colors),
         };
         let full = Area::new(1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0);
-        let radius = 18.0;
+        let radius = if self.view == View::Folded {
+            23.0
+        } else {
+            18.0
+        };
         let (bg, line) = (ui.c.bg, ui.c.line);
         ui.fill(full, radius, bg);
         self.slider = None;
         match self.view {
-            View::Folded => self.draw_folded(&mut ui),
+            View::Folded => self.draw_folded(&mut ui, w as f32),
             View::Open => {
                 self.draw_strip(&mut ui, Some(self.page));
                 match self.page {
                     Page::Play => self.draw_play(&mut ui),
                     Page::Analysis => self.draw_analysis(&mut ui, h as f32),
-                    Page::Coach => self.draw_coach(&mut ui),
                 }
             }
             View::Settings => {
@@ -1455,119 +1354,24 @@ impl Panel {
         }
     }
 
-    fn draw_folded(&self, ui: &mut Ui) {
-        let w = WIDTH;
+    fn draw_folded(&self, ui: &mut Ui, w: f32) {
         let c = ui.c;
-        ui.logo(36.0, 36.0, 17.0);
-        ui.text("Rusty-chess", 62.0, 43.0, Style::new(19.0, true, c.text));
-        ui.icon_button(
-            Area::new(w - 50.0, 18.0, 36.0, 36.0),
-            Icon::Down,
-            Target::Open,
-        );
-        let pill_x = ui.pill(w - 58.0, 36.0, self.short_state(), self.health_color(&c));
-        ui.targets
-            .push((Area::new(0.0, 0.0, pill_x - 4.0, 66.0), Target::Open));
-        let card = Area::new(16.0, 70.0, w - 32.0, 62.0);
-        ui.fill(card, 14.0, c.card);
-        let big = Style::new(28.0, true, c.text);
-        let label = self.status.label.clone().unwrap_or_else(|| "-".to_string());
-        ui.text(&label, card.x + 16.0, card.y + 42.0, big);
-        let tx = card.x + 16.0 + ui.width_of(&label, big).max(56.0) + 18.0;
-        let think = seconds_label(self.settings.think_ms);
-        let small = Style::new(12.5, false, c.dim);
-        let think_w = ui.width_of(&think, small);
-        ui.text(
-            &think,
-            card.x + card.w - 16.0,
-            card.y + 37.0,
-            small.align(Align::Right),
-        );
-        let room = card.x + card.w - 16.0 - think_w - 12.0 - tx;
-        let strong = Style::new(16.0, true, c.text);
-        if let Some(notice) = &self.status.notice {
-            let style = Style::new(13.0, true, c.accent);
-            let (first, second) = ui.wrap(notice, style, room);
-            ui.text(&first, tx, card.y + 27.0, style);
-            if let Some(second) = second {
-                ui.text(
-                    &second,
-                    tx,
-                    card.y + 46.0,
-                    Style::new(13.0, false, c.accent),
-                );
-            }
-            return self.draw_folded_buttons(ui);
+        let all = Area::new(0.0, 0.0, w, FOLDED.1 as f32);
+        if ui.hovered(Target::Open) {
+            ui.fill(Area::new(1.0, 1.0, w - 2.0, 46.0), 23.0, c.hover);
         }
-        let first = match (&self.status.best, self.status.my_turn) {
-            (Some(best), true) => format!("{}: {best}", self.best_word()),
-            (_, true) => "Thinking...".to_string(),
-            (_, false) if !self.status.watching => "Stopped".to_string(),
-            (_, false) => "Their move".to_string(),
+        ui.logo(25.0, 24.0, 14.0);
+        ui.circle(53.0, 24.0, 5.0, self.health_color(&c));
+        let short = match (&self.status.label, self.status.health) {
+            (Some(label), Health::Good) => label.clone(),
+            (_, Health::Off) => "Stopped".to_string(),
+            (_, Health::Bad) => "Lost sync".to_string(),
+            (_, Health::Busy) => "Looking".to_string(),
+            (_, Health::Good) => "Ready".to_string(),
         };
-        let first = ui.fit(&first, strong, room);
-        ui.text(&first, tx, card.y + 27.0, strong);
-        let mut second = Vec::new();
-        if let Some(depth) = self.status.depth {
-            second.push(format!("depth {depth}"));
-        }
-        second.push(format!("{} to move", self.status.to_move.name()));
-        let second = ui.fit(&second.join(" · "), small, room);
-        ui.text(&second, tx, card.y + 47.0, small);
-        self.draw_folded_buttons(ui);
-    }
-
-    fn draw_folded_buttons(&self, ui: &mut Ui) {
-        let w = WIDTH;
-        let c = ui.c;
-        let bar = Area::new(16.0, 144.0, w - 32.0, 8.0);
-        let (mine, theirs) = self.bar_colors();
-        ui.fill(bar, 4.0, theirs);
-        let filled = bar.w * self.shown_eval.clamp(0.0, 1.0);
-        if filled > 0.5 {
-            ui.fill(Area::new(bar.x, bar.y, filled, bar.h), 4.0, mine);
-        }
-        ui.frame(bar, 4.0, c.line, 1.0);
-        let bw = (w - 32.0 - 4.0 * 8.0) / 5.0;
-        let area = |i: f32| Area::new(16.0 + i * (bw + 8.0), 164.0, bw, 46.0);
-        if self.status.watching {
-            ui.square_button(
-                area(0.0),
-                Icon::Stop,
-                Target::Act(PanelAction::Command(Command::Stop)),
-                true,
-            );
-        } else {
-            ui.square_button(
-                area(0.0),
-                Icon::Play,
-                Target::Act(PanelAction::Command(Command::Start)),
-                false,
-            );
-        }
-        ui.square_button(
-            area(1.0),
-            if self.status.hints {
-                Icon::Eye
-            } else {
-                Icon::EyeOff
-            },
-            Target::Act(PanelAction::Command(Command::Toggle)),
-            self.status.hints,
-        );
-        ui.square_button(
-            area(2.0),
-            Icon::Resync,
-            Target::Act(PanelAction::Command(Command::Resync)),
-            false,
-        );
-        ui.square_button(
-            area(3.0),
-            Icon::Flip,
-            Target::Act(PanelAction::Command(Command::Flip)),
-            false,
-        );
-        ui.square_button(area(4.0), Icon::Gear, Target::ShowSettings, false);
+        ui.text(&short, 65.0, 30.5, Style::new(17.0, true, c.text));
+        ui.icon(Icon::Down, w - 24.0, 24.0, c.dim);
+        ui.targets.push((all, Target::Open));
     }
 
     fn best_word(&self) -> &'static str {
@@ -2026,187 +1830,6 @@ impl Panel {
         }
     }
 
-    fn draw_coach(&self, ui: &mut Ui) {
-        let w = WIDTH;
-        let c = ui.c;
-        let top = STRIP + 12.0;
-        let review = self.status.review.as_ref();
-        let extra = review.filter(|_| self.why).map_or(0.0, |r| {
-            [r.best_line.is_some(), r.played_line.is_some()]
-                .iter()
-                .filter(|b| **b)
-                .count() as f32
-                * 22.0
-                + 8.0
-        });
-        let card = Area::new(16.0, top, w - 32.0, 116.0 + extra);
-        ui.fill(card, 14.0, c.card);
-        ui.caps("YOUR LAST MOVE", card.x + 18.0, card.y + 26.0);
-        ui.pill(
-            card.x + card.w - 12.0,
-            card.y + 21.0,
-            self.short_state(),
-            self.health_color(&c),
-        );
-        let small = Style::new(13.0, false, c.dim);
-        match review {
-            Some(review) => {
-                let big = Style::new(24.0, true, c.text);
-                ui.text(&review.text, card.x + 18.0, card.y + 64.0, big);
-                if let Some(class) = review.class {
-                    let x = card.x + 18.0 + ui.width_of(&review.text, big) + 12.0;
-                    let style = Style::new(13.0, true, INK);
-                    let bw = ui.width_of(class.name(), style) + 24.0;
-                    ui.fill(
-                        Area::new(x, card.y + 42.0, bw, 28.0),
-                        14.0,
-                        class_color(class),
-                    );
-                    ui.text(class.name(), x + 12.0, card.y + 61.0, style);
-                }
-                let summary = match &review.eval {
-                    Some(eval) => format!("{eval} · {}", review.summary),
-                    None => review.summary.clone(),
-                };
-                let (first, second) = ui.wrap(&summary, small, card.w - 36.0);
-                ui.text(&first, card.x + 18.0, card.y + 92.0, small);
-                if let Some(second) = second
-                    && !self.why
-                {
-                    ui.text(&second, card.x + 18.0, card.y + 109.0, small);
-                }
-                if self.why {
-                    let mut y = card.y + 118.0;
-                    let label = Style::new(12.5, true, c.text);
-                    let text = Style::new(12.5, false, c.text);
-                    for (name, line) in
-                        [("Best", &review.best_line), ("Yours", &review.played_line)]
-                    {
-                        if let Some(line) = line {
-                            ui.text(name, card.x + 18.0, y, label);
-                            let line = ui.fit(line, text, card.w - 90.0);
-                            ui.text(&line, card.x + 72.0, y, text);
-                            y += 22.0;
-                        }
-                    }
-                }
-            }
-            None => {
-                ui.text(
-                    "No move to review yet",
-                    card.x + 18.0,
-                    card.y + 64.0,
-                    Style::new(20.0, true, c.text),
-                );
-                ui.text(
-                    "Play a move and the coach rates it here.",
-                    card.x + 18.0,
-                    card.y + 92.0,
-                    small,
-                );
-            }
-        }
-        let label = Style::new(14.5, true, c.text);
-        let y = card.y + card.h + 30.0;
-        ui.text("Hint level", 18.0, y, label);
-        let current = if self.status.hints {
-            self.settings.hint_level
-        } else {
-            HintLevel::Off
-        };
-        let levels: Vec<(String, Target, bool)> = [
-            (HintLevel::Off, "Off"),
-            (HintLevel::Piece, "Piece"),
-            (HintLevel::Square, "Square"),
-            (HintLevel::Full, "Full move"),
-        ]
-        .iter()
-        .map(|(level, name)| {
-            (
-                name.to_string(),
-                Target::Act(PanelAction::Setting(Setting::Hints(*level))),
-                current == *level,
-            )
-        })
-        .collect();
-        ui.segmented(16.0, y + 10.0, w - 32.0, &levels);
-        let banner = Area::new(16.0, y + 56.0, w - 32.0, 46.0);
-        let (fill, icon, color, text) = match &self.status.threat {
-            ThreatInfo::Move(m) => (
-                mix(c.bg, ORANGE, 0.16),
-                Icon::Warning,
-                ORANGE,
-                format!("Opponent threatens {m}"),
-            ),
-            ThreatInfo::Nothing => (
-                c.card,
-                Icon::Check,
-                GREEN,
-                "No threats right now".to_string(),
-            ),
-            ThreatInfo::Looking => (
-                c.card,
-                Icon::Warning,
-                c.dim,
-                "Looking for threats...".to_string(),
-            ),
-            ThreatInfo::Waiting => (
-                c.card,
-                Icon::Warning,
-                c.dim,
-                "Threats show on your move".to_string(),
-            ),
-        };
-        ui.fill(banner, 12.0, fill);
-        ui.icon(icon, banner.x + 26.0, banner.y + banner.h / 2.0, color);
-        let style = Style::new(14.5, true, color);
-        let text = ui.fit(&text, style, banner.w - 62.0);
-        ui.text(&text, banner.x + 50.0, banner.y + 29.0, style);
-        let y = banner.y + banner.h + 32.0;
-        ui.text("Accuracy", 18.0, y, label);
-        for (i, (name, value, ink)) in [
-            ("You", self.status.accuracy[0], c.text),
-            ("Opponent", self.status.accuracy[1], c.dim),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let row = y + 26.0 + i as f32 * 26.0;
-            ui.text(name, 18.0, row, Style::new(14.0, false, c.dim));
-            let track = Area::new(112.0, row - 8.0, w - 112.0 - 72.0, 8.0);
-            ui.fill(track, 4.0, c.line);
-            if let Some(v) = value {
-                let filled = track.w * (v / 100.0).clamp(0.0, 1.0);
-                if filled > 0.5 {
-                    ui.fill(Area::new(track.x, track.y, filled, track.h), 4.0, *ink);
-                }
-            }
-            let shown = value.map_or("-".to_string(), |v| format!("{v:.0}%"));
-            ui.text(
-                &shown,
-                w - 18.0,
-                row,
-                Style::new(14.0, true, c.text).align(Align::Right),
-            );
-        }
-        let by = y + 26.0 + 2.0 * 26.0 + 6.0;
-        let bw = (w - 32.0 - 10.0) / 2.0;
-        ui.button(
-            Area::new(16.0, by, bw, 48.0),
-            "Why?",
-            Icon::Question,
-            Target::Why,
-            self.why,
-        );
-        ui.button(
-            Area::new(16.0 + bw + 10.0, by, bw, 48.0),
-            "Show threat",
-            Icon::Warning,
-            Target::Act(PanelAction::Command(Command::Threat)),
-            self.status.show_threat,
-        );
-    }
-
     fn draw_settings(&mut self, ui: &mut Ui) {
         let w = WIDTH;
         let c = ui.c;
@@ -2530,7 +2153,6 @@ mod tests {
             start_folded: true,
             lines: 1,
             arrows: false,
-            hint_level: HintLevel::Full,
             position: HOME_POSITION,
             right: true,
             bottom: false,
@@ -2572,23 +2194,23 @@ mod tests {
         assert_eq!(panel.size(), (380, 550));
         assert_eq!(click(&mut panel, Target::Fold), None);
         assert_eq!(panel.view, View::Folded);
-        assert_eq!(panel.size(), (380, 224));
+        assert_eq!(panel.size(), (172, 48));
     }
 
     #[test]
     fn tabs_switch_pages_like_a_browser() {
         let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
         panel.view = View::Open;
-        for page in [Page::Analysis, Page::Coach, Page::Play] {
+        for page in [Page::Analysis, Page::Play] {
             assert_eq!(click(&mut panel, Target::Page(page)), None);
             assert_eq!(panel.page, page);
             assert_eq!(panel.size(), (380, 550));
         }
         click(&mut panel, Target::ShowSettings);
         assert_eq!(panel.view, View::Settings);
-        click(&mut panel, Target::Page(Page::Coach));
+        click(&mut panel, Target::Page(Page::Analysis));
         assert_eq!(panel.view, View::Open);
-        assert_eq!(panel.page, Page::Coach);
+        assert_eq!(panel.page, Page::Analysis);
     }
 
     #[test]
@@ -2622,46 +2244,11 @@ mod tests {
     }
 
     #[test]
-    fn coach_page_sets_hint_level_and_threats() {
+    fn folded_button_only_opens_the_panel() {
         let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
-        panel.view = View::Open;
-        panel.page = Page::Coach;
-        let square = Target::Act(PanelAction::Setting(Setting::Hints(HintLevel::Square)));
-        assert_eq!(
-            click(&mut panel, square),
-            Some(PanelAction::Setting(Setting::Hints(HintLevel::Square)))
-        );
-        assert_eq!(panel.settings.hint_level, HintLevel::Square);
-        let off = Target::Act(PanelAction::Setting(Setting::Hints(HintLevel::Off)));
-        click(&mut panel, off);
-        assert_eq!(panel.settings.hint_level, HintLevel::Square);
-        let threat = Target::Act(PanelAction::Command(Command::Threat));
-        assert_eq!(
-            click(&mut panel, threat),
-            Some(PanelAction::Command(Command::Threat))
-        );
-        assert_eq!(click(&mut panel, Target::Why), None);
-        assert!(panel.why);
-    }
-
-    #[test]
-    fn folded_view_has_the_main_buttons() {
-        let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
-        for command in [
-            Command::Stop,
-            Command::Toggle,
-            Command::Resync,
-            Command::Flip,
-        ] {
-            let target = Target::Act(PanelAction::Command(command));
-            assert_eq!(
-                click(&mut panel, target),
-                Some(PanelAction::Command(command))
-            );
-            assert_eq!(panel.view, View::Folded);
-        }
-        click(&mut panel, Target::ShowSettings);
-        assert_eq!(panel.view, View::Settings);
+        panel.render(1.0);
+        assert!(panel.targets.iter().all(|(_, t)| *t == Target::Open));
+        assert_eq!(panel.size(), (172, 48));
         assert_eq!(count_label(12_400_000), "12.4M");
         assert_eq!(count_label(512_000), "512k");
         assert_eq!(count_label(950), "950");
@@ -2907,16 +2494,6 @@ mod tests {
             hashfull: 340,
             wdl: None,
         });
-        status.review = Some(MoveReview {
-            text: "14. Bxe5?!".to_string(),
-            class: Some(Class::Inaccuracy),
-            eval: Some("-0.8".to_string()),
-            summary: "Better was Nd4, keeping the bishop pair".to_string(),
-            best_line: Some("Nd4 Bd7 c3 (+0.1)".to_string()),
-            played_line: Some("Bxe5 Nxe5 Nxe5 (-0.8)".to_string()),
-        });
-        status.threat = ThreatInfo::Move("Qxf7+".to_string());
-        status.accuracy = [Some(87.0), Some(79.0)];
         status
     }
 
@@ -2924,7 +2501,6 @@ mod tests {
     fn renders_every_view_and_tab_at_any_scale() {
         for status in [PanelStatus::starting(Side::Black), busy_status()] {
             let mut panel = Panel::new(settings(), status);
-            panel.why = true;
             render_all(&mut panel);
         }
     }
@@ -2934,7 +2510,6 @@ mod tests {
             (View::Folded, Page::Play, Tab::Engine),
             (View::Open, Page::Play, Tab::Engine),
             (View::Open, Page::Analysis, Tab::Engine),
-            (View::Open, Page::Coach, Tab::Engine),
             (View::Settings, Page::Play, Tab::Engine),
             (View::Settings, Page::Play, Tab::Colours),
             (View::Settings, Page::Play, Tab::Panel),
