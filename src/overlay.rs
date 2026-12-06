@@ -1,5 +1,5 @@
 use crate::calibration::{Homography, square_cell};
-use crate::config::{Config, HintLevel, LabelPosition, OverlayConfig, Side, board_rect_of};
+use crate::config::{Config, LabelPosition, OverlayConfig, Side, board_rect_of};
 use crate::panel::{Panel, PanelAction, PanelSettings, PanelStatus, Press, Setting};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, anyhow};
@@ -48,9 +48,7 @@ pub struct Scene {
     pub best: Option<(Square, Square)>,
     pub label: Option<String>,
     pub lost_sync: bool,
-    pub level: HintLevel,
     pub arrows: bool,
-    pub threat: Option<(Square, Square)>,
 }
 
 impl Scene {
@@ -62,39 +60,19 @@ impl Scene {
             best: None,
             label: None,
             lost_sync: false,
-            level: HintLevel::Full,
             arrows: false,
-            threat: None,
         }
     }
 
     pub fn marks(&self) -> Vec<Mark> {
-        if !self.visible {
-            return Vec::new();
-        }
-        let mut marks = Vec::new();
-        if self.hints
-            && self.level != HintLevel::Off
-            && let Some((from, to)) = self.best
-        {
-            marks.push(Mark {
+        match self.best {
+            Some((from, to)) if self.visible && self.hints => vec![Mark {
                 from,
                 to,
-                level: self.level,
                 arrow: self.arrows,
-                threat: false,
-            });
+            }],
+            _ => Vec::new(),
         }
-        if let Some((from, to)) = self.threat {
-            marks.push(Mark {
-                from,
-                to,
-                level: HintLevel::Full,
-                arrow: self.arrows,
-                threat: true,
-            });
-        }
-        marks
     }
 }
 
@@ -102,12 +80,8 @@ impl Scene {
 pub struct Mark {
     pub from: Square,
     pub to: Square,
-    pub level: HintLevel,
     pub arrow: bool,
-    pub threat: bool,
 }
-
-const THREAT_COLOR: [u8; 3] = [255, 140, 40];
 
 const ARROW_START: f64 = 0.32;
 
@@ -162,22 +136,15 @@ pub fn arrow_polygon(from: Square, to: Square, side: Side) -> Vec<[f64; 2]> {
 }
 
 fn shapes(mark: &Mark, side: Side, badge: bool) -> Shapes {
-    let full_arrow = mark.arrow && mark.level == HintLevel::Full;
-    let show_from = matches!(mark.level, HintLevel::Piece | HintLevel::Full) && !full_arrow;
-    let show_to = matches!(mark.level, HintLevel::Square | HintLevel::Full) && !full_arrow;
-    let badge =
-        (badge && !mark.threat && matches!(mark.level, HintLevel::Square | HintLevel::Full))
-            .then_some(mark.to);
+    let badge = badge.then_some(mark.to);
     let mut brackets = Vec::new();
-    if show_from {
+    if !mark.arrow {
         brackets.extend(bracket_lines(mark.from, side, false));
-    }
-    if show_to {
         brackets.extend(bracket_lines(mark.to, side, badge.is_some()));
     }
     Shapes {
         brackets,
-        arrow: full_arrow.then(|| arrow_polygon(mark.from, mark.to, side)),
+        arrow: mark.arrow.then(|| arrow_polygon(mark.from, mark.to, side)),
         badge,
     }
 }
@@ -538,11 +505,7 @@ impl Renderer {
             .as_ref()
             .filter(|_| self.font.is_some() && self.config.badge);
         for mark in scene.marks() {
-            let [r, g, b] = if mark.threat {
-                THREAT_COLOR
-            } else {
-                self.config.color
-            };
+            let [r, g, b] = self.config.color;
             let paint = solid([r, g, b, 235]);
             let shapes = shapes(&mark, scene.side, badge_text.is_some());
             let size = square_size(mark.to, scene.side, board);
@@ -1498,17 +1461,11 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{HintLevel, Side};
+    use crate::config::Side;
     use shakmaty::Square;
 
     fn full(from: Square, to: Square, arrow: bool) -> Mark {
-        Mark {
-            from,
-            to,
-            level: HintLevel::Full,
-            arrow,
-            threat: false,
-        }
+        Mark { from, to, arrow }
     }
 
     fn readable(mask: &[bool], col: usize, row: usize) -> f64 {
@@ -1574,32 +1531,16 @@ mod tests {
     }
 
     #[test]
-    fn hint_levels_mark_the_piece_the_square_or_both() {
+    fn hints_show_only_when_visible_and_on() {
         let mut scene = Scene::empty(Side::White);
+        assert!(scene.marks().is_empty());
         scene.best = Some((Square::E2, Square::E4));
-        scene.label = Some("+0.3".to_string());
-        let count = |scene: &Scene| {
-            marks_mask(&scene.marks(), Side::White, 256)
-                .iter()
-                .filter(|m| **m)
-                .count()
-        };
-        let full_count = count(&scene);
-        scene.level = HintLevel::Piece;
-        let piece = marks_mask(&scene.marks(), Side::White, 256);
-        assert!(piece[(6 * 32 + 3) * 256 + 4 * 32 + 3]);
-        assert!(!piece[(4 * 32 + 3) * 256 + 4 * 32 + 3]);
-        scene.level = HintLevel::Square;
-        let square = marks_mask(&scene.marks(), Side::White, 256);
-        assert!(!square[(6 * 32 + 3) * 256 + 4 * 32 + 3]);
-        assert!(square[(4 * 32 + 3) * 256 + 4 * 32 + 3]);
-        assert!(count(&scene) < full_count);
+        assert_eq!(scene.marks(), vec![full(Square::E2, Square::E4, false)]);
+        scene.arrows = true;
+        assert!(scene.marks()[0].arrow);
         scene.hints = false;
         assert!(scene.marks().is_empty());
-        scene.threat = Some((Square::D8, Square::H4));
-        let marks = scene.marks();
-        assert_eq!(marks.len(), 1);
-        assert!(marks[0].threat);
+        scene.hints = true;
         scene.visible = false;
         assert!(scene.marks().is_empty());
     }
