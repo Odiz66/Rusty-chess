@@ -1,6 +1,7 @@
 use crate::capture::Frame;
 use crate::config::{
-    CaptureConfig, Config, DetectionConfig, EngineConfig, OverlayConfig, Side, config_path,
+    CaptureConfig, Config, DetectionConfig, EngineConfig, OverlayConfig, PanelConfig, Side,
+    config_path,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use image::{GenericImageView, Pixel, RgbaImage};
@@ -435,6 +436,7 @@ pub fn save_calibration(corners: [[f64; 2]; 4], side: Side) -> Result<Config> {
             detection: DetectionConfig::default(),
             engine: EngineConfig::default(),
             overlay: OverlayConfig::default(),
+            panel: PanelConfig::default(),
         },
     };
     config.corners = corners;
