@@ -120,13 +120,22 @@ impl Engine {
             "setoption name Hash value {}",
             config.effective_hash_mb().max(1)
         ))?;
+        let level = strength(config.elo);
+        process.send(&format!("setoption name MultiPV value {}", level.multipv))?;
+        match level.uci_elo {
+            Some(elo) => {
+                process.send("setoption name UCI_LimitStrength value true")?;
+                process.send(&format!("setoption name UCI_Elo value {elo}"))?;
+            }
+            None => process.send("setoption name UCI_LimitStrength value false")?,
+        }
         process.send("ucinewgame")?;
         process.send("isready")?;
         wait_for(&rx, "readyok", Duration::from_secs(10))
             .context("Stockfish did not become ready")?;
         let worker = thread::Builder::new()
             .name("stockfish".into())
-            .spawn(move || worker(process, rx, on_event))?;
+            .spawn(move || worker(process, rx, on_event, level.temperature))?;
         Ok(Engine {
             tx,
             worker: Some(worker),
@@ -163,11 +172,114 @@ impl Drop for Engine {
 
 struct Search {
     id: u64,
-    line: Option<PvLine>,
+    lines: Vec<PvLine>,
     stopping: bool,
 }
 
-fn worker(mut process: Process, rx: Receiver<Message>, on_event: impl Fn(EngineEvent)) {
+const STOCKFISH_MIN_ELO: u32 = 1320;
+
+const STOCKFISH_MAX_ELO: u32 = 3190;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Strength {
+    pub uci_elo: Option<u32>,
+    pub multipv: u32,
+    pub temperature: Option<f64>,
+}
+
+pub fn strength(elo: u32) -> Strength {
+    match elo {
+        0 => Strength {
+            uci_elo: None,
+            multipv: 1,
+            temperature: None,
+        },
+        e if e >= STOCKFISH_MIN_ELO => Strength {
+            uci_elo: Some(e.min(STOCKFISH_MAX_ELO)),
+            multipv: 1,
+            temperature: None,
+        },
+        e => Strength {
+            uci_elo: None,
+            multipv: 4 + (STOCKFISH_MIN_ELO - e) / 90,
+            temperature: Some(40.0 + (STOCKFISH_MIN_ELO - e) as f64 * 0.3),
+        },
+    }
+}
+
+fn centipawns(score: Score) -> f64 {
+    match score {
+        Score::Cp(cp) => cp as f64,
+        Score::Mate(n) if n > 0 => 10_000.0 - n as f64 * 10.0,
+        Score::Mate(n) => -10_000.0 - n as f64 * 10.0,
+    }
+}
+
+fn random_unit(state: &mut u64) -> f64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 11) as f64 / (1u64 << 53) as f64
+}
+
+pub fn choose_line(
+    lines: &[PvLine],
+    best: Option<&str>,
+    temperature: Option<f64>,
+    seed: &mut u64,
+) -> Option<PvLine> {
+    let best = best?;
+    let usable: Vec<&PvLine> = lines.iter().filter(|l| !l.moves.is_empty()).collect();
+    if let Some(t) = temperature
+        && usable.len() > 1
+    {
+        let top = usable
+            .iter()
+            .map(|l| centipawns(l.score))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let weights: Vec<f64> = usable
+            .iter()
+            .map(|l| (-(top - centipawns(l.score)) / t.max(1.0)).exp())
+            .collect();
+        let mut pick = random_unit(seed) * weights.iter().sum::<f64>();
+        for (line, weight) in usable.iter().zip(&weights) {
+            if pick < *weight {
+                return Some((*line).clone());
+            }
+            pick -= weight;
+        }
+        return usable.last().map(|l| (*l).clone());
+    }
+    usable
+        .iter()
+        .find(|l| l.moves.first().map(String::as_str) == Some(best))
+        .map(|l| (*l).clone())
+        .or_else(|| {
+            usable.first().map(|l| PvLine {
+                moves: vec![best.to_string()],
+                ..(*l).clone()
+            })
+        })
+        .or_else(|| {
+            Some(PvLine {
+                multipv: 1,
+                depth: 0,
+                score: Score::Cp(0),
+                moves: vec![best.to_string()],
+            })
+        })
+}
+
+fn worker(
+    mut process: Process,
+    rx: Receiver<Message>,
+    on_event: impl Fn(EngineEvent),
+    temperature: Option<f64>,
+) {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+        | 1;
     let mut search: Option<Search> = None;
     let mut queued: Option<(u64, String, u64)> = None;
     let mut new_game = false;
@@ -220,15 +332,18 @@ fn worker(mut process: Process, rx: Receiver<Message>, on_event: impl Fn(EngineE
                     {
                         on_event(EngineEvent::Analysis(Analysis {
                             id: s.id,
-                            line: best.and(s.line),
+                            line: choose_line(&s.lines, best.as_deref(), temperature, &mut seed),
                         }));
                     }
                 } else if let Some(info) = parse_info(&line)
                     && let Some(s) = &mut search
                     && !s.stopping
-                    && info.multipv == 1
                 {
-                    s.line = Some(info);
+                    let index = info.multipv.saturating_sub(1) as usize;
+                    if s.lines.len() <= index {
+                        s.lines.resize(index + 1, info.clone());
+                    }
+                    s.lines[index] = info;
                 }
                 if search.is_some() {
                     continue;
@@ -256,7 +371,7 @@ fn worker(mut process: Process, rx: Receiver<Message>, on_event: impl Fn(EngineE
             }
             search = Some(Search {
                 id,
-                line: None,
+                lines: Vec::new(),
                 stopping: false,
             });
         }
@@ -412,6 +527,65 @@ mod tests {
         );
         assert_eq!(parse_bestmove("bestmove (none)"), Some(None));
         assert_eq!(parse_bestmove("info depth 1"), None);
+    }
+
+    fn line(mv: &str, cp: i32) -> PvLine {
+        PvLine {
+            multipv: 1,
+            depth: 10,
+            score: Score::Cp(cp),
+            moves: vec![mv.to_string()],
+        }
+    }
+
+    #[test]
+    fn strength_levels() {
+        assert_eq!(strength(0).uci_elo, None);
+        assert_eq!(strength(0).multipv, 1);
+        assert_eq!(strength(1500).uci_elo, Some(1500));
+        assert_eq!(strength(3000).uci_elo, Some(3000));
+        assert_eq!(strength(1320).temperature, None);
+        let weak = strength(600);
+        assert_eq!(weak.uci_elo, None);
+        assert_eq!(weak.multipv, 12);
+        assert_eq!(strength(1300).multipv, 4);
+        assert!(weak.temperature.unwrap() > strength(1200).temperature.unwrap());
+    }
+
+    #[test]
+    fn suggestion_follows_stockfish_choice() {
+        let lines = [line("e2e4", 30), line("d2d4", 25)];
+        let mut seed = 7;
+        let chosen = choose_line(&lines, Some("d2d4"), None, &mut seed).unwrap();
+        assert_eq!(chosen.moves[0], "d2d4");
+        assert_eq!(chosen.score, Score::Cp(25));
+        assert_eq!(choose_line(&lines, None, None, &mut seed), None);
+        let lonely = choose_line(&[], Some("g1f3"), None, &mut seed).unwrap();
+        assert_eq!(lonely.moves[0], "g1f3");
+    }
+
+    #[test]
+    fn weak_levels_sometimes_pick_worse_moves() {
+        let lines = [
+            line("a", 50),
+            line("b", 0),
+            line("c", -100),
+            line("d", -400),
+        ];
+        let mut seed = 12345;
+        let mut counts = [0; 4];
+        for _ in 0..4000 {
+            let chosen = choose_line(&lines, Some("a"), Some(200.0), &mut seed).unwrap();
+            let i = ["a", "b", "c", "d"]
+                .iter()
+                .position(|m| *m == chosen.moves[0])
+                .unwrap();
+            counts[i] += 1;
+        }
+        assert!(counts[0] > counts[1] && counts[1] > counts[2] && counts[2] > counts[3]);
+        assert!(counts[0] < 4000 && counts[3] > 0);
+        let sharp = choose_line(&lines, Some("b"), Some(0.001), &mut seed).unwrap();
+        assert_eq!(sharp.moves[0], "a");
     }
 
     #[test]
