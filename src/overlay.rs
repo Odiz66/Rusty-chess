@@ -492,6 +492,7 @@ struct OverlayApp {
     loop_handle: Option<LoopHandle<'static, OverlayApp>>,
     last_move: Instant,
     flush_scheduled: bool,
+    animation_scheduled: bool,
 }
 
 impl OverlayApp {
@@ -747,6 +748,36 @@ impl OverlayApp {
         }
     }
 
+    fn schedule_animation(&mut self) {
+        if self.animation_scheduled
+            || !self
+                .panel
+                .as_ref()
+                .is_some_and(|host| host.panel.animating())
+        {
+            return;
+        }
+        let Some(handle) = &self.loop_handle else {
+            return;
+        };
+        let timer = Timer::from_duration(ANIMATION_FRAME);
+        if handle
+            .insert_source(timer, |_, _, app: &mut OverlayApp| {
+                let more = app.panel.as_mut().is_some_and(|host| host.panel.animate());
+                app.draw_panel();
+                if more {
+                    TimeoutAction::ToDuration(ANIMATION_FRAME)
+                } else {
+                    app.animation_scheduled = false;
+                    TimeoutAction::Drop
+                }
+            })
+            .is_ok()
+        {
+            self.animation_scheduled = true;
+        }
+    }
+
     fn set_cursor(&mut self, force: bool) {
         let Some(device) = &self.cursor else { return };
         let over = self
@@ -790,6 +821,8 @@ const BTN_LEFT: u32 = 0x110;
 const DRAG_START: f64 = 4.0;
 
 const MOVE_EVERY: Duration = Duration::from_millis(8);
+
+const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
 struct PanelDrag {
     grab: (f64, f64),
@@ -1249,6 +1282,7 @@ pub fn run(
         loop_handle: None,
         last_move: Instant::now(),
         flush_scheduled: false,
+        animation_scheduled: false,
     };
     event_queue
         .roundtrip(&mut app)
@@ -1288,6 +1322,7 @@ pub fn run(
                     && host.panel.set_status(status)
                 {
                     app.draw_panel();
+                    app.schedule_animation();
                 }
             }
             ChannelEvent::Msg(OverlayMsg::Quit) | ChannelEvent::Closed => app.exit = true,
