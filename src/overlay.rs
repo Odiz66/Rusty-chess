@@ -1,5 +1,5 @@
 use crate::calibration::{Homography, square_cell};
-use crate::config::{Config, LabelPosition, OverlayConfig, Side, board_rect_of};
+use crate::config::{Config, HintLevel, LabelPosition, OverlayConfig, Side, board_rect_of};
 use crate::panel::{Panel, PanelAction, PanelSettings, PanelStatus, Press, Setting};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, anyhow};
@@ -43,28 +43,149 @@ use wayland_client::{Connection, QueueHandle};
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
     pub visible: bool,
+    pub hints: bool,
     pub side: Side,
     pub best: Option<(Square, Square)>,
     pub label: Option<String>,
     pub lost_sync: bool,
+    pub level: HintLevel,
+    pub arrows: bool,
+    pub threat: Option<(Square, Square)>,
 }
 
 impl Scene {
     pub fn empty(side: Side) -> Scene {
         Scene {
             visible: true,
+            hints: true,
             side,
             best: None,
             label: None,
             lost_sync: false,
+            level: HintLevel::Full,
+            arrows: false,
+            threat: None,
         }
+    }
+
+    pub fn marks(&self) -> Vec<Mark> {
+        if !self.visible {
+            return Vec::new();
+        }
+        let mut marks = Vec::new();
+        if self.hints
+            && self.level != HintLevel::Off
+            && let Some((from, to)) = self.best
+        {
+            marks.push(Mark {
+                from,
+                to,
+                level: self.level,
+                arrow: self.arrows,
+                threat: false,
+            });
+        }
+        if let Some((from, to)) = self.threat {
+            marks.push(Mark {
+                from,
+                to,
+                level: HintLevel::Full,
+                arrow: self.arrows,
+                threat: true,
+            });
+        }
+        marks
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub from: Square,
+    pub to: Square,
+    pub level: HintLevel,
+    pub arrow: bool,
+    pub threat: bool,
+}
+
+const THREAT_COLOR: [u8; 3] = [255, 140, 40];
+
+const ARROW_START: f64 = 0.32;
+
+const ARROW_END: f64 = 0.26;
+
+const ARROW_HALF_WIDTH: f64 = 0.075;
+
+const ARROW_HEAD_HALF_WIDTH: f64 = 0.2;
+
+const ARROW_HEAD: f64 = 0.34;
+
+struct Shapes {
+    brackets: Vec<[[f64; 2]; 3]>,
+    arrow: Option<Vec<[f64; 2]>>,
+    badge: Option<Square>,
+}
+
+fn square_center(sq: Square, side: Side) -> [f64; 2] {
+    let [x, y] = square_corner(sq, side);
+    [x + SQUARE / 2.0, y + SQUARE / 2.0]
+}
+
+pub fn arrow_polygon(from: Square, to: Square, side: Side) -> Vec<[f64; 2]> {
+    let a = square_center(from, side);
+    let b = square_center(to, side);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let length = dx.hypot(dy).max(1e-9);
+    let d = [dx / length, dy / length];
+    let n = [-d[1], d[0]];
+    let at = |p: [f64; 2], along: f64, across: f64| {
+        [
+            p[0] + d[0] * along + n[0] * across,
+            p[1] + d[1] * along + n[1] * across,
+        ]
+    };
+    let start = at(a, ARROW_START * SQUARE, 0.0);
+    let tip = at(b, -ARROW_END * SQUARE, 0.0);
+    let span = length - (ARROW_START + ARROW_END) * SQUARE;
+    let head = (ARROW_HEAD * SQUARE).min(span * 0.75);
+    let base = at(tip, -head, 0.0);
+    let w = ARROW_HALF_WIDTH * SQUARE;
+    let hw = ARROW_HEAD_HALF_WIDTH * SQUARE;
+    vec![
+        at(start, 0.0, w),
+        at(base, 0.0, w),
+        at(base, 0.0, hw),
+        tip,
+        at(base, 0.0, -hw),
+        at(base, 0.0, -w),
+        at(start, 0.0, -w),
+    ]
+}
+
+fn shapes(mark: &Mark, side: Side, badge: bool) -> Shapes {
+    let full_arrow = mark.arrow && mark.level == HintLevel::Full;
+    let show_from = matches!(mark.level, HintLevel::Piece | HintLevel::Full) && !full_arrow;
+    let show_to = matches!(mark.level, HintLevel::Square | HintLevel::Full) && !full_arrow;
+    let badge =
+        (badge && !mark.threat && matches!(mark.level, HintLevel::Square | HintLevel::Full))
+            .then_some(mark.to);
+    let mut brackets = Vec::new();
+    if show_from {
+        brackets.extend(bracket_lines(mark.from, side, false));
+    }
+    if show_to {
+        brackets.extend(bracket_lines(mark.to, side, badge.is_some()));
+    }
+    Shapes {
+        brackets,
+        arrow: full_arrow.then(|| arrow_polygon(mark.from, mark.to, side)),
+        badge,
     }
 }
 
 pub enum OverlayMsg {
     Scene(Scene),
     Board([[f64; 2]; 4]),
-    Status(PanelStatus),
+    Status(Box<PanelStatus>),
     Quit,
 }
 
@@ -143,7 +264,7 @@ fn square_size(sq: Square, side: Side, map: impl Fn([f64; 2]) -> [f64; 2]) -> f6
         / 4.0
 }
 
-pub fn marks_mask(moves: &[(Square, Square)], side: Side, size: u32) -> Vec<bool> {
+pub fn marks_mask(marks: &[Mark], side: Side, size: u32) -> Vec<bool> {
     let Some(mut pixmap) = Pixmap::new(size, size) else {
         return vec![false; (size * size) as usize];
     };
@@ -155,22 +276,40 @@ pub fn marks_mask(moves: &[(Square, Square)], side: Side, size: u32) -> Vec<bool
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
-    for (from, to) in moves {
-        let mut lines = bracket_lines(*from, side, false);
-        lines.extend(bracket_lines(*to, side, true));
-        if let Some(path) = lines_path(&lines, |p| mul(p, scale)) {
+    let edge = Stroke {
+        width: 2.0,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    for mark in marks {
+        let shapes = shapes(mark, side, true);
+        if let Some(path) = lines_path(&shapes.brackets, |p| mul(p, scale)) {
             pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
         }
-        let [right, top] = mul(badge_anchor(*to, side), scale);
-        let w = 0.6 * SQUARE * scale;
-        let h = 0.27 * SQUARE * scale;
-        if let Some(rect) = Rect::from_xywh(
-            (right - w) as f32 - 1.0,
-            top as f32 - 1.0,
-            w as f32 + 2.0,
-            h as f32 + 2.0,
-        ) {
-            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        if let Some(arrow) = &shapes.arrow
+            && let Some(path) = polygon_path(std::slice::from_ref(arrow), |p| mul(p, scale))
+        {
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            pixmap.stroke_path(&path, &paint, &edge, Transform::identity(), None);
+        }
+        if let Some(to) = shapes.badge {
+            let [right, top] = mul(badge_anchor(to, side), scale);
+            let w = 0.6 * SQUARE * scale;
+            let h = 0.27 * SQUARE * scale;
+            if let Some(rect) = Rect::from_xywh(
+                (right - w) as f32 - 1.0,
+                top as f32 - 1.0,
+                w as f32 + 2.0,
+                h as f32 + 2.0,
+            ) {
+                pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+            }
         }
     }
     pixmap.pixels().iter().map(|p| p.alpha() > 0).collect()
@@ -364,7 +503,7 @@ impl Renderer {
             |p: [f64; 2]| -> [f64; 2] { [(p[0] - origin[0]) * scale, (p[1] - origin[1]) * scale] };
         let board = |p: [f64; 2]| to_surface(self.homography.apply(p));
         let screen = |p: [f64; 2]| to_surface(p);
-        self.draw_brackets(&mut pixmap, scene, &board);
+        self.draw_marks(&mut pixmap, scene, &board);
         if scene.lost_sync {
             let m = 0.012;
             let frame = vec![[-m, -m], [1.0 + m, -m], [1.0 + m, 1.0 + m], [-m, 1.0 + m]];
@@ -388,49 +527,69 @@ impl Renderer {
         Some(pixmap)
     }
 
-    fn draw_brackets(
+    fn draw_marks(
         &self,
         pixmap: &mut Pixmap,
         scene: &Scene,
         board: &impl Fn([f64; 2]) -> [f64; 2],
     ) {
-        let Some((from, to)) = scene.best else {
-            return;
-        };
-        let badge = scene
+        let badge_text = scene
             .label
             .as_ref()
             .filter(|_| self.font.is_some() && self.config.badge);
-        let [r, g, b] = self.config.color;
-        let paint = solid([r, g, b, 235]);
-        for (sq, skip) in [(from, false), (to, badge.is_some())] {
-            let size = square_size(sq, scene.side, board);
+        for mark in scene.marks() {
+            let [r, g, b] = if mark.threat {
+                THREAT_COLOR
+            } else {
+                self.config.color
+            };
+            let paint = solid([r, g, b, 235]);
+            let shapes = shapes(&mark, scene.side, badge_text.is_some());
+            let size = square_size(mark.to, scene.side, board);
             let stroke = Stroke {
                 width: (BRACKET_WIDTH * size) as f32,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             };
-            if let Some(path) = lines_path(&bracket_lines(sq, scene.side, skip), board) {
+            if let Some(path) = lines_path(&shapes.brackets, board) {
                 pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
             }
+            if let Some(arrow) = &shapes.arrow
+                && let Some(path) = polygon_path(std::slice::from_ref(arrow), board)
+            {
+                pixmap.fill_path(
+                    &path,
+                    &solid([r, g, b, 215]),
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            if let (Some(to), Some(text)) = (shapes.badge, badge_text) {
+                self.draw_badge(pixmap, text, to, scene.side, &paint, board);
+            }
         }
-        let Some(text) = badge else { return };
-        let size = square_size(to, scene.side, board) as f32;
+    }
+
+    fn draw_badge(
+        &self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        to: Square,
+        side: Side,
+        paint: &Paint,
+        board: &impl Fn([f64; 2]) -> [f64; 2],
+    ) {
+        let size = square_size(to, side, board) as f32;
         let px = BADGE_TEXT as f32 * size;
         let pad = px * 0.32;
         let w = self.text_width(text, px) + pad * 2.0;
         let h = px * 1.35;
-        let [right, top] = board(badge_anchor(to, scene.side)).map(|v| v as f32);
+        let [right, top] = board(badge_anchor(to, side)).map(|v| v as f32);
         let x = right - w;
         if let Some(path) = rounded_rect(x, top, w, h, h * 0.3) {
-            pixmap.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            pixmap.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
         }
         self.draw_text(pixmap, text, x + pad, top + h * 0.5 + px * 0.36, px);
     }
@@ -1319,7 +1478,7 @@ pub fn run(
             }
             ChannelEvent::Msg(OverlayMsg::Status(status)) => {
                 if let Some(host) = &mut app.panel
-                    && host.panel.set_status(status)
+                    && host.panel.set_status(*status)
                 {
                     app.draw_panel();
                     app.schedule_animation();
@@ -1339,12 +1498,35 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Side;
+    use crate::config::{HintLevel, Side};
     use shakmaty::Square;
+
+    fn full(from: Square, to: Square, arrow: bool) -> Mark {
+        Mark {
+            from,
+            to,
+            level: HintLevel::Full,
+            arrow,
+            threat: false,
+        }
+    }
+
+    fn readable(mask: &[bool], col: usize, row: usize) -> f64 {
+        let base = crate::detection::square_mask(true);
+        let mut readable = 0;
+        for y in 0..32 {
+            for x in 0..32 {
+                if base[y * 32 + x] && !mask[(row * 32 + y) * 256 + col * 32 + x] {
+                    readable += 1;
+                }
+            }
+        }
+        readable as f64 / 1024.0
+    }
 
     #[test]
     fn mask_covers_corners_and_badge_but_not_the_piece() {
-        let mask = marks_mask(&[(Square::E2, Square::E4)], Side::White, 256);
+        let mask = marks_mask(&[full(Square::E2, Square::E4, false)], Side::White, 256);
         let at = |x: usize, y: usize| mask[y * 256 + x];
         let (fx, fy) = (4 * 32, 6 * 32);
         let (tx, ty) = (4 * 32, 4 * 32);
@@ -1358,24 +1540,68 @@ mod tests {
 
     #[test]
     fn marks_leave_most_of_the_squares_readable() {
-        let mask = marks_mask(&[(Square::G1, Square::F3)], Side::White, 256);
-        let base = crate::detection::square_mask(true);
+        let mask = marks_mask(&[full(Square::G1, Square::F3, false)], Side::White, 256);
         for (col, row) in [(6usize, 7usize), (5, 5)] {
-            let mut readable = 0;
-            for y in 0..32 {
-                for x in 0..32 {
-                    if base[y * 32 + x] && !mask[(row * 32 + y) * 256 + col * 32 + x] {
-                        readable += 1;
-                    }
-                }
-            }
-            let fraction = readable as f64 / 1024.0;
-            eprintln!("square ({col},{row}) readable {fraction:.2}");
+            let fraction = readable(&mask, col, row);
             assert!(
                 fraction > 0.35,
                 "only {fraction:.2} of the square is readable"
             );
         }
+    }
+
+    #[test]
+    fn arrows_stay_off_the_pieces() {
+        for (from, to) in [
+            (Square::E2, Square::E4),
+            (Square::G1, Square::F3),
+            (Square::A1, Square::H8),
+            (Square::E2, Square::E3),
+        ] {
+            let mask = marks_mask(&[full(from, to, true)], Side::White, 256);
+            assert!(mask.iter().any(|m| *m));
+            for (sq, needed) in [(from, 0.6), (to, 0.4)] {
+                let col = sq.file() as usize;
+                let row = 7 - sq.rank() as usize;
+                let fraction = readable(&mask, col, row);
+                assert!(fraction > needed, "{sq}: only {fraction:.2} is readable");
+                assert!(!mask[(row * 32 + 16) * 256 + col * 32 + 16]);
+            }
+        }
+        let arrow = arrow_polygon(Square::E2, Square::E4, Side::White);
+        assert_eq!(arrow.len(), 7);
+        assert!(arrow[3][1] > 0.5 && arrow[3][1] < 0.625);
+    }
+
+    #[test]
+    fn hint_levels_mark_the_piece_the_square_or_both() {
+        let mut scene = Scene::empty(Side::White);
+        scene.best = Some((Square::E2, Square::E4));
+        scene.label = Some("+0.3".to_string());
+        let count = |scene: &Scene| {
+            marks_mask(&scene.marks(), Side::White, 256)
+                .iter()
+                .filter(|m| **m)
+                .count()
+        };
+        let full_count = count(&scene);
+        scene.level = HintLevel::Piece;
+        let piece = marks_mask(&scene.marks(), Side::White, 256);
+        assert!(piece[(6 * 32 + 3) * 256 + 4 * 32 + 3]);
+        assert!(!piece[(4 * 32 + 3) * 256 + 4 * 32 + 3]);
+        scene.level = HintLevel::Square;
+        let square = marks_mask(&scene.marks(), Side::White, 256);
+        assert!(!square[(6 * 32 + 3) * 256 + 4 * 32 + 3]);
+        assert!(square[(4 * 32 + 3) * 256 + 4 * 32 + 3]);
+        assert!(count(&scene) < full_count);
+        scene.hints = false;
+        assert!(scene.marks().is_empty());
+        scene.threat = Some((Square::D8, Square::H4));
+        let marks = scene.marks();
+        assert_eq!(marks.len(), 1);
+        assert!(marks[0].threat);
+        scene.visible = false;
+        assert!(scene.marks().is_empty());
     }
 
     #[test]
