@@ -6,6 +6,7 @@ mod detection;
 mod engine;
 mod ipc;
 mod overlay;
+mod panel;
 mod tracking;
 
 use std::io::IsTerminal;
@@ -89,6 +90,8 @@ enum Cmd {
             help = "Read the screen from an image file (re-read every frame) instead of capturing it"
         )]
         image: Option<PathBuf>,
+        #[arg(long, help = "Do not show the panel with buttons in the corner")]
+        no_panel: bool,
     },
     #[command(about = "Show or hide the move hints of the running instance")]
     Toggle,
@@ -134,7 +137,11 @@ fn main() -> ExitCode {
             let delay = if image.is_some() { 0 } else { delay };
             cmd_learn(image.as_deref(), delay)
         }
-        Cmd::Run { no_overlay, image } => cmd_run(image, no_overlay),
+        Cmd::Run {
+            no_overlay,
+            image,
+            no_panel,
+        } => cmd_run(image, no_overlay, no_panel),
         Cmd::Toggle => cmd_client(Command::Toggle),
         Cmd::Resync => cmd_client(Command::Resync),
         Cmd::Flip => cmd_client(Command::Flip),
