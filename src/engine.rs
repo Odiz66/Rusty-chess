@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 pub enum Purpose {
     Hint,
     Eval,
-    Threat,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,7 +366,7 @@ fn worker(
                         let lines: Vec<PvLine> = s.lines.into_iter().flatten().collect();
                         let temperature = match s.purpose {
                             Purpose::Hint => level.temperature,
-                            _ => None,
+                            Purpose::Eval => None,
                         };
                         let line = choose_line(&lines, best.as_deref(), temperature, &mut seed);
                         on_event(EngineEvent::Analysis(Analysis {
@@ -408,7 +407,7 @@ fn worker(
             let limited = request.purpose == Purpose::Hint && level.uci_elo.is_some();
             let multipv = match request.purpose {
                 Purpose::Hint => request.lines.max(level.multipv),
-                _ => request.lines,
+                Purpose::Eval => request.lines,
             }
             .max(1);
             let mut commands = Vec::new();
