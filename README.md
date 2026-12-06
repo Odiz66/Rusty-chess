@@ -52,13 +52,12 @@ Do this again only when you switch to another game, site or board style.
 
 ## The panel
 
-A small panel stays in the top right corner, below your bar and above every
-window. Folded, it shows the score, the best move, an eval bar and five buttons:
-Stop, Hints, Resync, Flip side and Settings. Click the arrow to open the whole
-panel. To move it, hold an empty spot of the panel and drag it anywhere; it
-stays on top and remembers where you leave it.
+A small button stays in the top right corner, below your bar and above every
+window. It shows the score; click it to open the panel. To move it, hold an
+empty spot of the panel (or the small button) and drag it anywhere; it stays on
+top and remembers where you leave it.
 
-The open panel has three tabs at the top, like a browser:
+The open panel has two tabs at the top, like a browser:
 
 **Rusty-chess** shows whose move it is, the best move, the opening and the
 score, with an eval bar next to it (your colour fills it from the bottom and it
@@ -78,13 +77,6 @@ rises when you are winning, like the bar on chess.com), and Stockfish's top line
 **Analysis** shows the score, the opening and the move number, your chances to
 win, draw or lose, a graph of the score over the whole game, how deep and fast
 Stockfish searched, and the top lines.
-
-**Coach** rates your last move (Best, Excellent, Good, Inaccuracy, Mistake or
-Blunder) and says what was better. **Why?** shows both lines side by side.
-**Hint level** chooses how much the board shows: Off, Piece (only the piece to
-move), Square (only where it goes) or Full move. The orange box says what your
-opponent threatens; **Show threat** marks it on the board in orange. Accuracy
-shows how well you and your opponent played this game.
 
 The gear opens the settings, with three tabs: **Engine** (strength from 600 to
 3000 Elo or Max, think time, threads, memory), **Colours** (themes, and a
@@ -147,7 +139,7 @@ All the code is in `src/`:
 | `detection.rs` | straightens the board and recognises the pieces |
 | `tracking.rs` | follows the game move by move, using only legal moves |
 | `engine.rs` | talks to Stockfish |
-| `coach.rs` | reviews your moves: mistakes, accuracy and threats |
+| `history.rs` | remembers the game and Stockfish's score for every move, for the graph |
 | `openings.rs` | names the opening from the moves played |
 | `openings.tsv` | the names of almost 3,900 openings, from the lichess opening list (public domain) |
 | `overlay.rs` | draws the brackets or arrows and the score on screen, and shows the panel |
