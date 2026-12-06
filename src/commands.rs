@@ -1,13 +1,13 @@
 use crate::calibration::Homography;
 use crate::capture::Capturer;
-use crate::coach::{self, History, for_color, san_line};
-use crate::config::{Config, HintLevel, Side, config_dir, templates_dir};
+use crate::config::{Config, Side, config_dir, templates_dir};
 use crate::detection::{Cell, Detection, Detector, FEATURE_BOARD, Flattener};
 use crate::engine::{Analysis, Engine, EngineEvent, Purpose, Request, Score};
+use crate::history::{History, for_color, san_line};
 use crate::ipc::Command;
 use crate::overlay::{Mark, OverlayMsg, Scene};
 use crate::panel::{
-    Health, PanelAction, PanelStatus, Setting, ThreatInfo, TopLine, memory_label, seconds_label,
+    Health, PanelAction, PanelStatus, Setting, TopLine, memory_label, seconds_label,
 };
 use crate::tracking::{TrackEvent, Tracker, equals_board, observation, rotated};
 use crate::{calibration, detection, ipc, openings, overlay};
@@ -16,7 +16,7 @@ use image::RgbImage;
 use shakmaty::fen::Fen;
 use shakmaty::san::San;
 use shakmaty::uci::UciMove;
-use shakmaty::{Board, Chess, Color, EnPassantMode, Position, Square};
+use shakmaty::{Board, Chess, Color, Position};
 use smithay_client_toolkit::reexports::calloop::channel as overlay_channel;
 use std::collections::VecDeque;
 use std::io::IsTerminal;
@@ -509,16 +509,6 @@ struct ShownMarks {
     hidden_at: Option<Instant>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Threat {
-    Looking,
-    Nothing,
-    Move {
-        san: String,
-        squares: Option<(Square, Square)>,
-    },
-}
-
 struct Session {
     config: Config,
     capturer: Capturer,
@@ -539,8 +529,6 @@ struct Session {
     relearn_allowed: bool,
     last_score: Option<Score>,
     history: History,
-    threat: Threat,
-    show_threat: bool,
     frames: VecDeque<Instant>,
     watching: bool,
     events: mpsc::Sender<Event>,
@@ -590,8 +578,6 @@ impl Session {
             relearn_allowed: true,
             last_score: None,
             history: History::default(),
-            threat: Threat::Looking,
-            show_threat: false,
             frames: VecDeque::new(),
             watching: true,
             events,
@@ -870,11 +856,6 @@ impl Session {
             Setting::StartFolded(folded) => panel.start_folded = folded,
             Setting::Lines(lines) => self.config.engine.lines = lines,
             Setting::Arrows(arrows) => self.config.overlay.arrows = arrows,
-            Setting::Hints(HintLevel::Off) => self.visible = false,
-            Setting::Hints(level) => {
-                self.config.overlay.hints = level;
-                self.visible = true;
-            }
             Setting::Place {
                 position,
                 right,
@@ -948,15 +929,6 @@ impl Session {
         let wdl = latest
             .and_then(|a| a.stats.wdl)
             .map(|[w, d, l]| if turn == user { [w, d, l] } else { [l, d, w] });
-        let threat = if !my_turn {
-            ThreatInfo::Waiting
-        } else {
-            match &self.threat {
-                Threat::Looking => ThreatInfo::Looking,
-                Threat::Nothing => ThreatInfo::Nothing,
-                Threat::Move { san, .. } => ThreatInfo::Move(san.clone()),
-            }
-        };
         let mut graph = self.history.graph(user);
         if graph.len() > GRAPH_POINTS {
             graph.drain(..graph.len() - GRAPH_POINTS);
@@ -983,13 +955,6 @@ impl Session {
             wdl,
             graph,
             stats: latest.map(|a| a.stats),
-            review: self.history.review(user),
-            threat,
-            show_threat: self.show_threat,
-            accuracy: [
-                self.history.accuracy(user),
-                self.history.accuracy(user.other()),
-            ],
             board: Some((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1]).round() as u32),
             fps: self.fps(),
             engine: format!(
@@ -1155,16 +1120,6 @@ impl Session {
                 "calibrating: finding the board and learning the pieces".to_string()
             }
             Command::CopyFen => self.copy_fen(),
-            Command::Threat => {
-                self.show_threat = !self.show_threat;
-                self.publish();
-                if self.show_threat {
-                    "showing what the opponent threatens"
-                } else {
-                    "threats hidden"
-                }
-                .to_string()
-            }
             Command::Quit => return (false, "stopping".to_string()),
         };
         (true, reply)
@@ -1195,7 +1150,6 @@ impl Session {
     fn position_changed(&mut self) {
         self.analysis_id += 1;
         self.latest = None;
-        self.threat = Threat::Looking;
         let pos = self.tracker.position();
         if !self.tracker.is_synced() || pos.legal_moves().is_empty() {
             self.engine.stop();
@@ -1204,7 +1158,7 @@ impl Session {
         }
         let engine = &self.config.engine;
         let my_turn = self.tracker.is_my_turn();
-        let mut requests = vec![Request {
+        let requests = vec![Request {
             id: self.analysis_id,
             purpose: if my_turn {
                 Purpose::Hint
@@ -1215,20 +1169,6 @@ impl Session {
             think_ms: engine.think_ms,
             lines: engine.lines.clamp(1, 3),
         }];
-        if my_turn && let Some(passed) = coach::null_move(pos) {
-            requests.push(Request {
-                id: self.analysis_id,
-                purpose: Purpose::Threat,
-                position: format!(
-                    "position fen {}",
-                    Fen::from_position(&passed, EnPassantMode::Legal)
-                ),
-                think_ms: (engine.think_ms / 2).clamp(100, 1000),
-                lines: 1,
-            });
-        } else if my_turn {
-            self.threat = Threat::Nothing;
-        }
         self.engine.plan(requests);
         self.publish();
     }
@@ -1239,29 +1179,6 @@ impl Session {
         }
         let position = self.tracker.position().clone();
         let user = self.tracker.side().color();
-        if analysis.purpose == Purpose::Threat {
-            let current = self
-                .latest
-                .as_ref()
-                .and_then(|a| a.lines.first())
-                .map_or(Score::Cp(0), |l| l.score);
-            self.threat = match analysis
-                .lines
-                .first()
-                .and_then(|null| coach::threat(current, &position, null).map(|san| (san, null)))
-            {
-                Some((san, null)) => Threat::Move {
-                    san,
-                    squares: null.moves.first().and_then(|m| match m.parse::<UciMove>() {
-                        Ok(UciMove::Normal { from, to, .. }) => Some((from, to)),
-                        _ => None,
-                    }),
-                },
-                None => Threat::Nothing,
-            };
-            self.publish();
-            return;
-        }
         let Some(best) = analysis.lines.first().or(analysis.line.as_ref()) else {
             return;
         };
@@ -1286,7 +1203,6 @@ impl Session {
         scene.visible = !self.board_hidden && self.watching && self.calibrate_at.is_none();
         scene.hints = self.visible;
         scene.lost_sync = self.lost;
-        scene.level = self.config.overlay.hints;
         scene.arrows = self.config.overlay.arrows;
         if !self.lost
             && self.tracker.is_my_turn()
@@ -1298,16 +1214,6 @@ impl Session {
                 scene.best = Some((from, to));
             }
             scene.label = Some(line.score.label());
-        }
-        if self.show_threat
-            && !self.lost
-            && self.tracker.is_my_turn()
-            && let Threat::Move {
-                squares: Some(squares),
-                ..
-            } = &self.threat
-        {
-            scene.threat = Some(*squares);
         }
         scene
     }
