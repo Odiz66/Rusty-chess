@@ -33,6 +33,8 @@ fish_add_path ~/.cargo/bin
 3. Switch to the game within 5 seconds and wait until it says `Saved 64 templates`.
 
 If the game window moves or changes size, it finds the board again by itself.
+If the pieces look different at the new size, it learns them again the next time
+the board shows the starting position (in RoChess, the lobby).
 Do this again only when you switch to another game, site or board style.
 
 ## 3. Play
@@ -80,6 +82,7 @@ were workspace keys. Then run `hyprctl reload`.
 | Hotkeys do nothing | check the lines in `hyprland.lua`, then `hyprctl reload` |
 | Red frame and `LOST SYNC` | something covers the board; clear it and it recovers by itself, or press SUPER + 8 |
 | Hints on the wrong squares | run `chess-helper calibrate` again |
+| `square(s) are unreadable` after resizing the window | show the starting position (in RoChess, the lobby) and it learns the pieces again, or run `chess-helper calibrate` |
 | `could not find the chess board` | run `chess-helper calibrate --manual` and click the 4 corners |
 | Tilted 3D board | use `chess-helper calibrate --manual`; it may read less reliably |
 
