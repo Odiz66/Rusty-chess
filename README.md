@@ -50,6 +50,31 @@ Do this again only when you switch to another game, site or board style.
    When the board is out of sight, for example on another workspace, the hints
    hide until it is back.
 
+## The panel
+
+A small button stays in the top right corner, below your bar and above every
+window. Click it to open the panel:
+
+| Button | Does |
+|---|---|
+| Stop / Start | stop or start watching the board |
+| Hints on / off | show or hide the brackets |
+| Resync | read the board again |
+| Flip side | switch white and black |
+| Calibrate | find the board and learn the pieces (show the starting position first) |
+| Settings | think time, Stockfish threads and memory, hint colour, panel corner, score badge, start folded, and Quit |
+
+Settings are saved straight away. The arrow at the top folds the panel back
+into the small button.
+
+To start chess-helper when you log in, add this to `~/.config/hypr/hyprland.lua`:
+
+```lua
+hl.on("hyprland.start", function ()
+  hl.exec_cmd("~/.cargo/bin/chess-helper run")
+end)
+```
+
 ## 4. Hotkeys
 
 Add this to the end of `~/.config/hypr/hyprland.lua`:
@@ -85,6 +110,7 @@ were workspace keys. Then run `hyprctl reload`.
 | `square(s) are unreadable` after resizing the window | show the starting position (in RoChess, the lobby) and it learns the pieces again, or run `chess-helper calibrate` |
 | `could not find the chess board` | run `chess-helper calibrate --manual` and click the 4 corners |
 | Tilted 3D board | use `chess-helper calibrate --manual`; it may read less reliably |
+| You do not want the panel | start it with `chess-helper run --no-panel` |
 
 ## Update
 
@@ -106,7 +132,8 @@ All the code is in `src/`:
 | `detection.rs` | straightens the board and recognises the pieces |
 | `tracking.rs` | follows the game move by move, using only legal moves |
 | `engine.rs` | talks to Stockfish |
-| `overlay.rs` | draws the brackets and the score on screen |
+| `overlay.rs` | draws the brackets and the score on screen, and shows the panel |
+| `panel.rs` | the panel in the corner: its buttons, settings and status |
 | `ipc.rs` | lets the hotkey commands talk to the running program |
 
 Tests are at the bottom of the file they test.
