@@ -257,7 +257,7 @@ impl Default for OverlayConfig {
         Self {
             label: LabelPosition::Left,
             font_size: 20.0,
-            color: [55, 57, 66],
+            color: [40, 40, 40],
             badge: true,
         }
     }
@@ -285,10 +285,10 @@ impl Default for PanelConfig {
             position: [10, 10],
             right: true,
             bottom: false,
-            background: [30, 31, 38],
-            buttons: [42, 44, 54],
-            highlight: [88, 166, 255],
-            text: [232, 234, 240],
+            background: [20, 20, 20],
+            buttons: [44, 44, 44],
+            highlight: [230, 230, 230],
+            text: [240, 240, 240],
         }
     }
 }
