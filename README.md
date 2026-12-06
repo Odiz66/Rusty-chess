@@ -53,7 +53,9 @@ Do this again only when you switch to another game, site or board style.
 ## The panel
 
 A small button stays in the top right corner, below your bar and above every
-window. Click it to open the panel:
+window. Click it to open the panel. To move it, hold an empty spot of the panel
+(or the folded button) and drag it anywhere; it stays on top and remembers
+where you leave it.
 
 | Button | Does |
 |---|---|
@@ -62,10 +64,11 @@ window. Click it to open the panel:
 | Resync | read the board again |
 | Flip side | switch white and black |
 | Calibrate | find the board and learn the pieces (show the starting position first) |
-| Settings | think time, Stockfish threads and memory, hint colour, panel corner, score badge, start folded, and Quit |
+| Settings | three tabs: **Engine** (strength from 600 to 3000 Elo or Max, think time, threads, memory), **Colours** (themes, and a palette for the panel, buttons, accent, text and hints), **Panel** (score badge, start folded, put the panel back in the top right, Quit) |
 
 Settings are saved straight away. The arrow at the top folds the panel back
-into the small button.
+into the small button. Below 1320 Elo the strength is approximate: the lower
+it is, the more often chess-helper suggests a worse move on purpose.
 
 To start chess-helper when you log in, add this to `~/.config/hypr/hyprland.lua`:
 
