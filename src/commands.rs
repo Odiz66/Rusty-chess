@@ -741,15 +741,34 @@ impl Session {
     }
 
     fn setting(&mut self, setting: Setting) {
-        let restart = matches!(setting, Setting::Threads(_) | Setting::HashMb(_));
+        let restart = matches!(
+            setting,
+            Setting::Threads(_) | Setting::HashMb(_) | Setting::Elo(_)
+        );
+        let panel = &mut self.config.panel;
         match setting {
             Setting::ThinkMs(ms) => self.config.engine.think_ms = ms,
             Setting::Threads(n) => self.config.engine.threads = n,
             Setting::HashMb(mb) => self.config.engine.hash_mb = mb,
-            Setting::Color(color) => self.config.overlay.color = color,
-            Setting::Corner(corner) => self.config.panel.corner = corner,
+            Setting::Elo(elo) => self.config.engine.elo = elo,
+            Setting::Colors(colors) => {
+                self.config.overlay.color = colors.hints;
+                panel.background = colors.background;
+                panel.buttons = colors.buttons;
+                panel.highlight = colors.highlight;
+                panel.text = colors.text;
+            }
             Setting::Badge(badge) => self.config.overlay.badge = badge,
-            Setting::StartFolded(folded) => self.config.panel.start_folded = folded,
+            Setting::StartFolded(folded) => panel.start_folded = folded,
+            Setting::Place {
+                position,
+                right,
+                bottom,
+            } => {
+                panel.position = position;
+                panel.right = right;
+                panel.bottom = bottom;
+            }
         }
         match Config::load() {
             Ok(mut stored) => {
