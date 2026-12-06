@@ -185,20 +185,44 @@ fn widened(profile: &[u32]) -> Vec<u32> {
         .collect()
 }
 
-fn best_start(profile: &[u32], size: f64) -> Option<(u64, usize)> {
+const STARTS_PER_SIZE: usize = 3;
+
+const CANDIDATES_CHECKED: usize = 300;
+
+const CELLS_NEEDED: usize = 56;
+
+fn grid_score(profile: &[u32], start: usize, size: f64) -> i64 {
+    let at = |k: f64| profile[(start as f64 + k * size).round() as usize] as i64;
+    let lines: i64 = (0..=8).map(|k| at(k as f64)).sum();
+    let middles: i64 = (0..8).map(|k| at(k as f64 + 0.5)).sum();
+    lines - middles
+}
+
+fn best_starts(profile: &[u32], size: f64) -> Vec<(i64, usize)> {
     let span = 8.0 * size;
     if span + 2.0 >= profile.len() as f64 {
-        return None;
+        return Vec::new();
     }
     let last = (profile.len() as f64 - 2.0 - span) as usize;
-    (1..=last)
-        .map(|start| {
-            let score: u64 = (0..=8)
-                .map(|k| profile[(start as f64 + k as f64 * size).round() as usize] as u64)
-                .sum();
-            (score, start)
-        })
-        .max()
+    let scores: Vec<(i64, usize)> = (1..=last)
+        .map(|start| (grid_score(profile, start, size), start))
+        .collect();
+    let mut picked: Vec<(i64, usize)> = Vec::new();
+    for _ in 0..STARTS_PER_SIZE {
+        let next = scores
+            .iter()
+            .filter(|(_, start)| {
+                picked
+                    .iter()
+                    .all(|(_, p)| (*start as f64 - *p as f64).abs() > size / 2.0)
+            })
+            .max();
+        match next {
+            Some(&candidate) if candidate.0 > 0 => picked.push(candidate),
+            _ => break,
+        }
+    }
+    picked
 }
 
 fn refine(profile: &[u32], start: f64, size: f64) -> (f64, f64) {
@@ -265,6 +289,14 @@ where
     I: GenericImageView,
     I::Pixel: Pixel<Subpixel = u8>,
 {
+    board_cells(image, x0, y0, sx, sy) >= CELLS_NEEDED
+}
+
+fn board_cells<I>(image: &I, x0: f64, y0: f64, sx: f64, sy: f64) -> usize
+where
+    I: GenericImageView,
+    I::Pixel: Pixel<Subpixel = u8>,
+{
     let colours: Vec<[f64; 3]> = (0..64)
         .map(|i| {
             let (row, col) = (i / 8, i % 8);
@@ -289,17 +321,16 @@ where
         |a: [f64; 3], b: [f64; 3]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
     let groups = [median(0), median(1)];
     if l1(groups[0], groups[1]) < 60.0 {
-        return false;
+        return 0;
     }
-    let consistent = colours
+    colours
         .iter()
         .enumerate()
         .filter(|(i, c)| {
             let own = (i / 8 + i % 8) % 2;
             l1(**c, groups[own]) < l1(**c, groups[1 - own])
         })
-        .count();
-    consistent >= 56
+        .count()
 }
 
 pub fn find_board(frame: &Frame) -> Option<[[f64; 2]; 4]> {
@@ -308,24 +339,32 @@ pub fn find_board(frame: &Frame) -> Option<[[f64; 2]; 4]> {
     let wide_columns = widened(&columns);
     let wide_rows = widened(&rows);
     let largest = (image.width().min(image.height()) as f64 - 4.0) / 8.0;
-    let mut best: Option<(u64, f64, usize, usize)> = None;
+    let mut candidates: Vec<(i64, f64, usize, usize)> = Vec::new();
     let mut size = 16.0;
     while size <= largest {
-        if let (Some((sx, x)), Some((sy, y))) = (
-            best_start(&wide_columns, size),
-            best_start(&wide_rows, size),
-        ) && best.is_none_or(|b| sx + sy > b.0)
-        {
-            best = Some((sx + sy, size, x, y));
+        let xs = best_starts(&wide_columns, size);
+        let ys = best_starts(&wide_rows, size);
+        for &(score_x, x) in &xs {
+            for &(score_y, y) in &ys {
+                candidates.push((score_x + score_y, size, x, y));
+            }
         }
         size += 0.25;
     }
-    let (_, size, x, y) = best?;
-    let (x0, sx) = refine(&columns, x as f64, size);
-    let (y0, sy) = refine(&rows, y as f64, size);
-    if (sx - sy).abs() > 0.06 * sx.max(sy) || !looks_like_a_board(image, x0, y0, sx, sy) {
-        return None;
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let mut best: Option<(usize, i64, [f64; 4])> = None;
+    for &(score, size, x, y) in candidates.iter().take(CANDIDATES_CHECKED) {
+        let (x0, sx) = refine(&columns, x as f64, size);
+        let (y0, sy) = refine(&rows, y as f64, size);
+        if (sx - sy).abs() > 0.06 * sx.max(sy) {
+            continue;
+        }
+        let cells = board_cells(image, x0, y0, sx, sy);
+        if cells >= CELLS_NEEDED && best.is_none_or(|b| (cells, score) > (b.0, b.1)) {
+            best = Some((cells, score, [x0, y0, sx, sy]));
+        }
     }
+    let (_, _, [x0, y0, sx, sy]) = best?;
     let to_logical = |px: f64, py: f64| -> [f64; 2] {
         [
             frame.origin[0] + px / frame.scale[0],
@@ -511,6 +550,35 @@ mod tests {
             let expected = [100.0 + px[0] / 1.25, 50.0 + px[1] / 1.25];
             assert!(
                 (got[0] - expected[0]).abs() < 1.0 && (got[1] - expected[1]).abs() < 1.0,
+                "got {got:?}, expected {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn finds_a_small_board_next_to_text() {
+        let mut frame = draw_board(1400, 900, 330.4, 300.2, 50.0, 1.0);
+        for (x, y, p) in frame.image.enumerate_pixels_mut() {
+            if (760..1390).contains(&x)
+                && y % 23 >= 4
+                && y % 23 < 18
+                && [1, 2, 5, 8].contains(&(x % 11))
+                && (x / 11 + y / 23) % 5 != 0
+            {
+                *p = image::Rgba([220, 225, 240, 255]);
+            }
+        }
+        let corners = find_board(&frame).expect("board not found");
+        let want = [
+            [330.4, 300.2],
+            [730.4, 300.2],
+            [730.4, 700.2],
+            [330.4, 700.2],
+        ];
+        for (got, px) in corners.iter().zip(want) {
+            let expected = [100.0 + px[0], 50.0 + px[1]];
+            assert!(
+                (got[0] - expected[0]).abs() < 1.5 && (got[1] - expected[1]).abs() < 1.5,
                 "got {got:?}, expected {expected:?}"
             );
         }
