@@ -165,6 +165,7 @@ pub struct EngineConfig {
     pub think_ms: u64,
     pub threads: u32,
     pub hash_mb: u32,
+    pub elo: u32,
 }
 
 impl Default for EngineConfig {
@@ -174,6 +175,7 @@ impl Default for EngineConfig {
             think_ms: 500,
             threads: 0,
             hash_mb: 0,
+            elo: 0,
         }
     }
 }
@@ -261,28 +263,32 @@ impl Default for OverlayConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum Corner {
-    #[default]
-    TopRight,
-    BottomRight,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelConfig {
     pub show: bool,
-    pub corner: Corner,
     pub start_folded: bool,
+    pub position: [i32; 2],
+    pub right: bool,
+    pub bottom: bool,
+    pub background: [u8; 3],
+    pub buttons: [u8; 3],
+    pub highlight: [u8; 3],
+    pub text: [u8; 3],
 }
 
 impl Default for PanelConfig {
     fn default() -> Self {
         Self {
             show: true,
-            corner: Corner::TopRight,
             start_folded: true,
+            position: [10, 10],
+            right: true,
+            bottom: false,
+            background: [30, 31, 38],
+            buttons: [42, 44, 54],
+            highlight: [88, 166, 255],
+            text: [232, 234, 240],
         }
     }
 }
