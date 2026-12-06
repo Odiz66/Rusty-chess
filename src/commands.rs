@@ -1,21 +1,26 @@
 use crate::calibration::Homography;
 use crate::capture::Capturer;
-use crate::config::{Config, Side, config_dir, templates_dir};
+use crate::coach::{self, History, for_color, san_line};
+use crate::config::{Config, HintLevel, Side, config_dir, templates_dir};
 use crate::detection::{Cell, Detection, Detector, FEATURE_BOARD, Flattener};
-use crate::engine::{Analysis, Engine, EngineEvent, Score};
+use crate::engine::{Analysis, Engine, EngineEvent, Purpose, Request, Score};
 use crate::ipc::Command;
-use crate::overlay::{OverlayMsg, Scene};
-use crate::panel::{Health, PanelAction, PanelStatus, Setting, memory_label, seconds_label};
+use crate::overlay::{Mark, OverlayMsg, Scene};
+use crate::panel::{
+    Health, PanelAction, PanelStatus, Setting, ThreatInfo, TopLine, memory_label, seconds_label,
+};
 use crate::tracking::{TrackEvent, Tracker, equals_board, observation, rotated};
-use crate::{calibration, detection, ipc, overlay};
-use anyhow::{Context, Result, anyhow};
+use crate::{calibration, detection, ipc, openings, overlay};
+use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
 use shakmaty::fen::Fen;
 use shakmaty::san::San;
 use shakmaty::uci::UciMove;
-use shakmaty::{Board, Chess, Position, Square};
+use shakmaty::{Board, Chess, Color, EnPassantMode, Position, Square};
 use smithay_client_toolkit::reexports::calloop::channel as overlay_channel;
+use std::collections::VecDeque;
 use std::io::IsTerminal;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -246,6 +251,79 @@ pub fn cmd_detect(debug: bool, out: &Path, image: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+const REPOSITORY: &str = "https://github.com/Odiz66/Rusty-chess";
+
+fn run_step(what: &str, program: &str, args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new(program)
+        .args(args)
+        .status()
+        .with_context(|| format!("could not run {program}"))?;
+    if !status.success() {
+        bail!("{what} failed");
+    }
+    Ok(())
+}
+
+fn source_version(source: &Path) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(source)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .context("could not run git")?;
+    if !output.status.success() {
+        bail!("could not read the version of {}", source.display());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn cmd_update() -> Result<()> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !source.join(".git").exists() {
+        bail!(
+            "this copy was built from {}, which is not a git clone, so it cannot update itself. Switch once with `git clone {REPOSITORY} ~/Rusty-chess`, then `cd ~/Rusty-chess` and `cargo install --path . --force`",
+            source.display()
+        );
+    }
+    let folder = source.to_string_lossy().to_string();
+    println!("Getting the newest version from GitHub...");
+    let before = source_version(source)?;
+    run_step(
+        "downloading the update",
+        "git",
+        &["-C", &folder, "pull", "--ff-only"],
+    )?;
+    if source_version(source)? == before {
+        println!("Rusty-chess is already up to date.");
+        return Ok(());
+    }
+    println!("Building the new version...");
+    run_step(
+        "building the update",
+        "cargo",
+        &["install", "--path", &folder, "--force", "--locked"],
+    )?;
+    if ipc::send(Command::Status).is_err() {
+        println!("Updated. Start it with `chess-helper run`.");
+        return Ok(());
+    }
+    ipc::send(Command::Quit).ok();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ipc::send(Command::Status).is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+    }
+    std::process::Command::new("chess-helper")
+        .arg("run")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .context("updated, but could not start it again; run `chess-helper run`")?;
+    println!("Updated and restarted Rusty-chess.");
+    Ok(())
+}
+
 pub fn cmd_client(command: Command) -> Result<()> {
     let reply = ipc::send(command)?;
     match reply.strip_prefix("error: ") {
@@ -421,10 +499,24 @@ const SEARCH_LATER: Duration = Duration::from_secs(5);
 
 const SEARCH_SLOWER_AFTER: Duration = Duration::from_secs(30);
 
+const GRAPH_POINTS: usize = 160;
+
+const LINE_PLIES: usize = 5;
+
 struct ShownMarks {
-    moves: Vec<(Square, Square)>,
+    marks: Vec<Mark>,
     side: Side,
     hidden_at: Option<Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Threat {
+    Looking,
+    Nothing,
+    Move {
+        san: String,
+        squares: Option<(Square, Square)>,
+    },
 }
 
 struct Session {
@@ -446,6 +538,10 @@ struct Session {
     search_error_shown: bool,
     relearn_allowed: bool,
     last_score: Option<Score>,
+    history: History,
+    threat: Threat,
+    show_threat: bool,
+    frames: VecDeque<Instant>,
     watching: bool,
     events: mpsc::Sender<Event>,
     calibrate_at: Option<Instant>,
@@ -455,24 +551,6 @@ struct Session {
     scene: Option<Scene>,
     shown: Vec<ShownMarks>,
     mask: Option<Vec<bool>>,
-}
-
-fn san_line(position: &Chess, uci: &[String], max: usize) -> String {
-    let mut pos = position.clone();
-    let mut out = Vec::new();
-    for text in uci.iter().take(max) {
-        let Ok(m) = text
-            .parse::<UciMove>()
-            .map_err(|_| ())
-            .and_then(|u| u.to_move(&pos).map_err(|_| ()))
-        else {
-            out.push(text.clone());
-            break;
-        };
-        out.push(San::from_move(&pos, m).to_string());
-        pos.play_unchecked(m);
-    }
-    out.join(" ")
 }
 
 impl Session {
@@ -511,6 +589,10 @@ impl Session {
             search_error_shown: false,
             relearn_allowed: true,
             last_score: None,
+            history: History::default(),
+            threat: Threat::Looking,
+            show_threat: false,
+            frames: VecDeque::new(),
             watching: true,
             events,
             calibrate_at: None,
@@ -539,6 +621,7 @@ impl Session {
         let frame = match self.capturer.capture(self.config.board_rect()) {
             Ok(frame) => {
                 self.capture_errors = 0;
+                self.count_frame();
                 frame
             }
             Err(e) => {
@@ -599,6 +682,28 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    fn count_frame(&mut self) {
+        let now = Instant::now();
+        self.frames.push_back(now);
+        while self
+            .frames
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2))
+        {
+            self.frames.pop_front();
+        }
+    }
+
+    fn fps(&self) -> Option<u32> {
+        let first = self.frames.front()?;
+        let last = self.frames.back()?;
+        let span = last.duration_since(*first).as_secs_f64();
+        if !self.watching || self.frames.len() < 2 || span <= 0.0 {
+            return None;
+        }
+        Some(((self.frames.len() - 1) as f64 / span).round() as u32)
     }
 
     fn learn_again(&mut self, flat: &RgbImage) -> Result<()> {
@@ -747,6 +852,7 @@ impl Session {
             setting,
             Setting::Threads(_) | Setting::HashMb(_) | Setting::Elo(_)
         );
+        let replan = matches!(setting, Setting::Lines(_) | Setting::ThinkMs(_));
         let panel = &mut self.config.panel;
         match setting {
             Setting::ThinkMs(ms) => self.config.engine.think_ms = ms,
@@ -762,6 +868,13 @@ impl Session {
             }
             Setting::Badge(badge) => self.config.overlay.badge = badge,
             Setting::StartFolded(folded) => panel.start_folded = folded,
+            Setting::Lines(lines) => self.config.engine.lines = lines,
+            Setting::Arrows(arrows) => self.config.overlay.arrows = arrows,
+            Setting::Hints(HintLevel::Off) => self.visible = false,
+            Setting::Hints(level) => {
+                self.config.overlay.hints = level;
+                self.visible = true;
+            }
             Setting::Place {
                 position,
                 right,
@@ -794,6 +907,8 @@ impl Session {
                 }
                 Err(e) => eprintln!("warning: could not restart Stockfish: {e:#}"),
             }
+        } else if replan {
+            self.position_changed();
         }
         self.publish();
     }
@@ -812,26 +927,71 @@ impl Session {
         } else {
             (Health::Busy, "Waiting for the board")
         };
-        let line = self.latest.as_ref().and_then(|a| a.line.as_ref());
+        let position = self.tracker.position();
+        let user = self.tracker.side().color();
+        let turn = position.turn();
+        let my_turn = self.tracker.is_my_turn();
+        let latest = self.latest.as_ref();
+        let chosen = latest.and_then(|a| a.line.as_ref()).filter(|_| my_turn);
         let c = &self.config.corners;
         let engine = &self.config.engine;
+        let lines = latest.map_or(Vec::new(), |a| {
+            a.lines
+                .iter()
+                .take(engine.lines.clamp(1, 3) as usize)
+                .map(|l| TopLine {
+                    score: for_color(l.score, turn, user).label(),
+                    moves: san_line(position, &l.moves, LINE_PLIES),
+                })
+                .collect()
+        });
+        let wdl = latest
+            .and_then(|a| a.stats.wdl)
+            .map(|[w, d, l]| if turn == user { [w, d, l] } else { [l, d, w] });
+        let threat = if !my_turn {
+            ThreatInfo::Waiting
+        } else {
+            match &self.threat {
+                Threat::Looking => ThreatInfo::Looking,
+                Threat::Nothing => ThreatInfo::Nothing,
+                Threat::Move { san, .. } => ThreatInfo::Move(san.clone()),
+            }
+        };
+        let mut graph = self.history.graph(user);
+        if graph.len() > GRAPH_POINTS {
+            graph.drain(..graph.len() - GRAPH_POINTS);
+        }
         PanelStatus {
             health,
             state: state.to_string(),
             side: self.tracker.side(),
-            my_turn: self.tracker.is_my_turn(),
+            to_move: if turn == Color::White {
+                Side::White
+            } else {
+                Side::Black
+            },
+            my_turn,
             watching: self.watching,
             hints: self.visible,
-            label: line.map(|l| l.score.label()),
+            label: self.last_score.map(Score::label),
             eval: self.last_score.map(Score::win_fraction),
-            best: line.map(|l| {
-                format!(
-                    "{} (depth {})",
-                    san_line(self.tracker.position(), &l.moves, 1),
-                    l.depth
-                )
-            }),
+            best: chosen.map(|l| san_line(position, &l.moves, 1)),
+            depth: chosen.map(|l| l.depth),
+            opening: openings::name_of(self.history.positions()).map(|o| o.label()),
+            move_number: position.fullmoves().get(),
+            lines,
+            wdl,
+            graph,
+            stats: latest.map(|a| a.stats),
+            review: self.history.review(user),
+            threat,
+            show_threat: self.show_threat,
+            accuracy: [
+                self.history.accuracy(user),
+                self.history.accuracy(user.other()),
+            ],
             board: Some((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1]).round() as u32),
+            fps: self.fps(),
             engine: format!(
                 "{} threads · {} · {}",
                 engine.effective_threads(),
@@ -846,7 +1006,9 @@ impl Session {
         let Some(overlay) = &self.overlay else { return };
         let status = self.status();
         if self.status_sent.as_ref() != Some(&status) {
-            overlay.send(OverlayMsg::Status(status.clone())).ok();
+            overlay
+                .send(OverlayMsg::Status(Box::new(status.clone())))
+                .ok();
             self.status_sent = Some(status);
         }
     }
@@ -855,6 +1017,7 @@ impl Session {
         match event {
             TrackEvent::Nothing => return,
             TrackEvent::Moved(moves) => {
+                self.history.moved(before, &moves);
                 let mut pos = before.clone();
                 let names: Vec<String> = moves
                     .iter()
@@ -868,11 +1031,13 @@ impl Session {
             }
             TrackEvent::NewGame => {
                 self.last_score = None;
+                self.history.restart(self.tracker.position());
                 println!("New game, you play {}", self.tracker.side().name());
                 self.engine.new_game();
             }
             TrackEvent::SideChanged(side) => {
                 self.last_score = None;
+                self.history.restart(self.tracker.position());
                 println!("New game, you play {}", side.name());
                 self.engine.new_game();
                 self.save_side(side);
@@ -888,11 +1053,17 @@ impl Session {
                 self.publish();
                 return;
             }
-            TrackEvent::Recovered => println!("Synced: {}", self.tracker.fen()),
-            TrackEvent::Resynced => println!(
-                "Missed a move; read the position from the board: {}",
-                self.tracker.fen()
-            ),
+            TrackEvent::Recovered => {
+                self.history.jumped(self.tracker.position());
+                println!("Synced: {}", self.tracker.fen());
+            }
+            TrackEvent::Resynced => {
+                self.history.jumped(self.tracker.position());
+                println!(
+                    "Missed a move; read the position from the board: {}",
+                    self.tracker.fen()
+                );
+            }
         }
         self.lost = false;
         self.position_changed();
@@ -974,7 +1145,7 @@ impl Session {
                 self.latest = None;
                 self.engine.stop();
                 self.publish();
-                "stopped watching; press Start or SUPER + 6 to watch again".to_string()
+                "stopped watching; press Start to watch again".to_string()
             }
             Command::Calibrate => {
                 self.watching = true;
@@ -983,24 +1154,82 @@ impl Session {
                 self.publish();
                 "calibrating: finding the board and learning the pieces".to_string()
             }
+            Command::CopyFen => self.copy_fen(),
+            Command::Threat => {
+                self.show_threat = !self.show_threat;
+                self.publish();
+                if self.show_threat {
+                    "showing what the opponent threatens"
+                } else {
+                    "threats hidden"
+                }
+                .to_string()
+            }
             Command::Quit => return (false, "stopping".to_string()),
         };
         (true, reply)
     }
 
+    fn copy_fen(&mut self) -> String {
+        let fen = self.tracker.fen();
+        let copied = std::process::Command::new("wl-copy")
+            .arg(&fen)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if copied {
+            self.set_notice("Copied the position (FEN)");
+        } else {
+            self.set_notice("Could not copy: install wl-clipboard");
+        }
+        self.publish();
+        if copied {
+            format!("copied {fen}")
+        } else {
+            format!("error: could not run wl-copy (install wl-clipboard); the FEN is {fen}")
+        }
+    }
+
     fn position_changed(&mut self) {
         self.analysis_id += 1;
         self.latest = None;
+        self.threat = Threat::Looking;
         let pos = self.tracker.position();
-        if self.tracker.is_my_turn() && !pos.legal_moves().is_empty() {
-            self.engine.analyze(
-                self.analysis_id,
-                self.tracker.uci_position(),
-                self.config.engine.think_ms,
-            );
-        } else {
+        if !self.tracker.is_synced() || pos.legal_moves().is_empty() {
             self.engine.stop();
+            self.publish();
+            return;
         }
+        let engine = &self.config.engine;
+        let my_turn = self.tracker.is_my_turn();
+        let mut requests = vec![Request {
+            id: self.analysis_id,
+            purpose: if my_turn {
+                Purpose::Hint
+            } else {
+                Purpose::Eval
+            },
+            position: self.tracker.uci_position(),
+            think_ms: engine.think_ms,
+            lines: engine.lines.clamp(1, 3),
+        }];
+        if my_turn && let Some(passed) = coach::null_move(pos) {
+            requests.push(Request {
+                id: self.analysis_id,
+                purpose: Purpose::Threat,
+                position: format!(
+                    "position fen {}",
+                    Fen::from_position(&passed, EnPassantMode::Legal)
+                ),
+                think_ms: (engine.think_ms / 2).clamp(100, 1000),
+                lines: 1,
+            });
+        } else if my_turn {
+            self.threat = Threat::Nothing;
+        }
+        self.engine.plan(requests);
         self.publish();
     }
 
@@ -1008,24 +1237,57 @@ impl Session {
         if analysis.id != self.analysis_id {
             return;
         }
-        if let Some(line) = &analysis.line {
+        let position = self.tracker.position().clone();
+        let user = self.tracker.side().color();
+        if analysis.purpose == Purpose::Threat {
+            let current = self
+                .latest
+                .as_ref()
+                .and_then(|a| a.lines.first())
+                .map_or(Score::Cp(0), |l| l.score);
+            self.threat = match analysis
+                .lines
+                .first()
+                .and_then(|null| coach::threat(current, &position, null).map(|san| (san, null)))
+            {
+                Some((san, null)) => Threat::Move {
+                    san,
+                    squares: null.moves.first().and_then(|m| match m.parse::<UciMove>() {
+                        Ok(UciMove::Normal { from, to, .. }) => Some((from, to)),
+                        _ => None,
+                    }),
+                },
+                None => Threat::Nothing,
+            };
+            self.publish();
+            return;
+        }
+        let Some(best) = analysis.lines.first().or(analysis.line.as_ref()) else {
+            return;
+        };
+        self.history.analysed(&position, best);
+        self.last_score = Some(for_color(best.score, position.turn(), user));
+        if analysis.purpose == Purpose::Hint
+            && let Some(line) = &analysis.line
+        {
             println!(
                 "Best: {} ({}, depth {})",
-                san_line(self.tracker.position(), &line.moves, 3),
+                san_line(&position, &line.moves, 3),
                 line.score.label(),
                 line.depth
             );
-            self.last_score = Some(line.score);
-            self.latest = Some(analysis);
         }
+        self.latest = Some(analysis);
         self.publish();
     }
 
     fn scene(&self) -> Scene {
         let mut scene = Scene::empty(self.tracker.side());
-        scene.visible =
-            self.visible && !self.board_hidden && self.watching && self.calibrate_at.is_none();
+        scene.visible = !self.board_hidden && self.watching && self.calibrate_at.is_none();
+        scene.hints = self.visible;
         scene.lost_sync = self.lost;
+        scene.level = self.config.overlay.hints;
+        scene.arrows = self.config.overlay.arrows;
         if !self.lost
             && self.tracker.is_my_turn()
             && let Some(line) = self.latest.as_ref().and_then(|a| a.line.as_ref())
@@ -1036,6 +1298,16 @@ impl Session {
                 scene.best = Some((from, to));
             }
             scene.label = Some(line.score.label());
+        }
+        if self.show_threat
+            && !self.lost
+            && self.tracker.is_my_turn()
+            && let Threat::Move {
+                squares: Some(squares),
+                ..
+            } = &self.threat
+        {
+            scene.threat = Some(*squares);
         }
         scene
     }
@@ -1054,25 +1326,25 @@ impl Session {
     }
 
     fn track_shown_marks(&mut self, scene: &Scene) {
-        let moves: Vec<(Square, Square)> = if scene.visible && self.overlay.is_some() {
-            scene.best.into_iter().collect()
+        let marks: Vec<Mark> = if self.overlay.is_some() {
+            scene.marks()
         } else {
             Vec::new()
         };
         let unchanged = self
             .shown
             .iter()
-            .any(|s| s.hidden_at.is_none() && s.moves == moves && s.side == scene.side);
-        if unchanged || (moves.is_empty() && self.shown.iter().all(|s| s.hidden_at.is_some())) {
+            .any(|s| s.hidden_at.is_none() && s.marks == marks && s.side == scene.side);
+        if unchanged || (marks.is_empty() && self.shown.iter().all(|s| s.hidden_at.is_some())) {
             return;
         }
         let now = Instant::now();
         for shown in &mut self.shown {
             shown.hidden_at.get_or_insert(now);
         }
-        if !moves.is_empty() {
+        if !marks.is_empty() {
             self.shown.push(ShownMarks {
-                moves,
+                marks,
                 side: scene.side,
                 hidden_at: None,
             });
@@ -1099,7 +1371,7 @@ impl Session {
         }
         let mut mask = vec![false; FEATURE_BOARD * FEATURE_BOARD];
         for shown in &self.shown {
-            let part = overlay::marks_mask(&shown.moves, shown.side, FEATURE_BOARD as u32);
+            let part = overlay::marks_mask(&shown.marks, shown.side, FEATURE_BOARD as u32);
             for (m, p) in mask.iter_mut().zip(part) {
                 *m |= p;
             }
