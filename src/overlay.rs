@@ -1,6 +1,6 @@
 use crate::calibration::{Homography, square_cell};
-use crate::config::{Config, Corner, LabelPosition, OverlayConfig, Side, board_rect_of};
-use crate::panel::{Panel, PanelAction, PanelSettings, PanelStatus, Setting};
+use crate::config::{Config, LabelPosition, OverlayConfig, Side, board_rect_of};
+use crate::panel::{Panel, PanelAction, PanelSettings, PanelStatus, Press, Setting};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, anyhow};
 use shakmaty::Square;
@@ -15,6 +15,10 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
 };
 use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::reexports::protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
+use smithay_client_toolkit::seat::relative_pointer::{
+    RelativeMotionEvent, RelativePointerHandler, RelativePointerState,
+};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -480,6 +484,9 @@ struct OverlayApp {
     cursor_shape: Option<Shape>,
     pointer_serial: u32,
     panel: Option<PanelHost>,
+    drag: Option<PanelDrag>,
+    relative: RelativePointerState,
+    relative_pointer: Option<ZwpRelativePointerV1>,
 }
 
 impl OverlayApp {
@@ -606,12 +613,9 @@ impl OverlayApp {
             Some("chess-helper-panel"),
             None,
         );
-        let anchor = match host.panel.settings.corner {
-            Corner::TopRight => Anchor::TOP | Anchor::RIGHT,
-            Corner::BottomRight => Anchor::BOTTOM | Anchor::RIGHT,
-        };
+        let (anchor, margins) = panel_anchor(&host.panel.settings);
         layer.set_anchor(anchor);
-        layer.set_margin(PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN, PANEL_MARGIN);
+        layer.set_margin(margins[0], margins[1], margins[2], margins[3]);
         let (w, h) = host.panel.size();
         layer.set_size(w, h);
         layer.set_exclusive_zone(0);
@@ -651,13 +655,74 @@ impl OverlayApp {
         present(&mut self.pool, layer, &pixmap, scale);
     }
 
+    fn apply_place(&mut self) {
+        let Some(host) = &self.panel else { return };
+        let Some(layer) = &host.layer else { return };
+        let (anchor, margins) = panel_anchor(&host.panel.settings);
+        layer.set_anchor(anchor);
+        layer.set_margin(margins[0], margins[1], margins[2], margins[3]);
+        layer.commit();
+    }
+
+    fn screen_size(&self) -> (f64, f64) {
+        self.output_state
+            .outputs()
+            .find_map(|o| self.output_state.info(&o).and_then(|i| i.logical_size))
+            .map_or((1920.0, 1080.0), |(w, h)| (w as f64, h as f64))
+    }
+
+    fn panel_top_left(&self, screen: (f64, f64)) -> (f64, f64) {
+        let Some(host) = &self.panel else {
+            return (0.0, 0.0);
+        };
+        let s = &host.panel.settings;
+        let (w, h) = (host.size.0 as f64, host.size.1 as f64);
+        let [px, py] = s.position;
+        let left = if s.right {
+            screen.0 - px as f64 - w
+        } else {
+            px as f64
+        };
+        let top = if s.bottom {
+            screen.1 - py as f64 - h
+        } else {
+            py as f64
+        };
+        (left, top)
+    }
+
+    fn move_panel(&mut self, left: f64, top: f64, screen: (f64, f64)) {
+        let Some(host) = &mut self.panel else { return };
+        let (w, h) = (host.size.0 as f64, host.size.1 as f64);
+        let left = left.clamp(0.0, (screen.0 - w).max(0.0));
+        let top = top.clamp(0.0, (screen.1 - h).max(0.0));
+        let right = left + w / 2.0 > screen.0 / 2.0;
+        let bottom = top + h / 2.0 > screen.1 / 2.0;
+        let position = [
+            if right { screen.0 - left - w } else { left }.round() as i32,
+            if bottom { screen.1 - top - h } else { top }.round() as i32,
+        ];
+        host.panel.apply(Setting::Place {
+            position,
+            right,
+            bottom,
+        });
+        self.apply_place();
+    }
+
     fn set_cursor(&mut self, force: bool) {
         let Some(device) = &self.cursor else { return };
         let over = self
             .panel
             .as_ref()
             .is_some_and(|host| host.panel.over_target());
-        let shape = if over { Shape::Pointer } else { Shape::Default };
+        let shape = if self.drag.as_ref().is_some_and(|d| d.moved) {
+            Shape::Grabbing
+        } else if over {
+            Shape::Pointer
+        } else {
+            Shape::Default
+        };
         if force || self.cursor_shape != Some(shape) {
             device.set_shape(self.pointer_serial, shape);
             self.cursor_shape = Some(shape);
@@ -666,15 +731,15 @@ impl OverlayApp {
 
     fn panel_action(&mut self, action: PanelAction) {
         match action {
-            PanelAction::Setting(Setting::Color(color)) => {
-                self.renderer.set_color(color);
+            PanelAction::Setting(Setting::Colors(colors)) => {
+                self.renderer.set_color(colors.hints);
                 self.draw();
             }
             PanelAction::Setting(Setting::Badge(badge)) => {
                 self.renderer.set_badge(badge);
                 self.draw();
             }
-            PanelAction::Setting(Setting::Corner(_)) => self.place_panel(),
+            PanelAction::Setting(Setting::Place { .. }) => self.apply_place(),
             _ => {}
         }
         if let Some(host) = &self.panel {
@@ -683,9 +748,39 @@ impl OverlayApp {
     }
 }
 
-const PANEL_MARGIN: i32 = 10;
-
 const BTN_LEFT: u32 = 0x110;
+
+const DRAG_START: f64 = 4.0;
+
+struct PanelDrag {
+    grab: (f64, f64),
+    left: f64,
+    top: f64,
+    total: (f64, f64),
+    moved: bool,
+    live: bool,
+}
+
+fn panel_anchor(settings: &PanelSettings) -> (Anchor, [i32; 4]) {
+    let [x, y] = settings.position;
+    let horizontal = if settings.right {
+        Anchor::RIGHT
+    } else {
+        Anchor::LEFT
+    };
+    let vertical = if settings.bottom {
+        Anchor::BOTTOM
+    } else {
+        Anchor::TOP
+    };
+    let margins = [
+        if settings.bottom { 0 } else { y },
+        if settings.right { x } else { 0 },
+        if settings.bottom { y } else { 0 },
+        if settings.right { 0 } else { x },
+    ];
+    (horizontal | vertical, margins)
+}
 
 struct PanelHost {
     panel: Panel,
@@ -855,6 +950,7 @@ impl SeatHandler for OverlayApp {
                 .cursor_shapes
                 .as_ref()
                 .map(|shapes| shapes.get_shape_device(&pointer, qh));
+            self.relative_pointer = self.relative.get_relative_pointer(&pointer, qh).ok();
             self.pointer = Some(pointer);
         }
     }
@@ -869,6 +965,9 @@ impl SeatHandler for OverlayApp {
         if capability == Capability::Pointer {
             if let Some(device) = self.cursor.take() {
                 device.destroy();
+            }
+            if let Some(relative) = self.relative_pointer.take() {
+                relative.destroy();
             }
             if let Some(pointer) = self.pointer.take() {
                 pointer.release();
@@ -890,25 +989,78 @@ impl PointerHandler for OverlayApp {
         let mut redraw = false;
         let mut entered = false;
         let mut actions = Vec::new();
+        let screen = self.screen_size();
         for event in events {
             if !self.panel_layer_is(&event.surface) {
                 continue;
             }
-            let Some(host) = &mut self.panel else { return };
             let (x, y) = event.position;
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_serial = serial;
                     entered = true;
-                    redraw |= host.panel.hover_at(x, y);
+                    if let Some(host) = &mut self.panel {
+                        redraw |= host.panel.hover_at(x, y);
+                    }
                 }
-                PointerEventKind::Leave { .. } => redraw |= host.panel.leave(),
-                PointerEventKind::Motion { .. } => redraw |= host.panel.hover_at(x, y),
+                PointerEventKind::Leave { .. } => {
+                    if self.drag.is_none()
+                        && let Some(host) = &mut self.panel
+                    {
+                        redraw |= host.panel.leave();
+                    }
+                }
+                PointerEventKind::Motion { .. } => {
+                    if let Some(drag) = &mut self.drag {
+                        if !drag.live {
+                            drag.total = (x - drag.grab.0, y - drag.grab.1);
+                            drag.moved |= drag.total.0.hypot(drag.total.1) >= DRAG_START;
+                        }
+                    } else if let Some(host) = &mut self.panel {
+                        redraw |= host.panel.slide(x);
+                        redraw |= host.panel.hover_at(x, y);
+                    }
+                }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    host.panel.press(x, y)
+                    let top_left = self.panel_top_left(screen);
+                    let Some(host) = &mut self.panel else {
+                        continue;
+                    };
+                    match host.panel.press(x, y) {
+                        Press::Handle => {
+                            self.drag = Some(PanelDrag {
+                                grab: (x, y),
+                                left: top_left.0,
+                                top: top_left.1,
+                                total: (0.0, 0.0),
+                                moved: false,
+                                live: self.relative_pointer.is_some(),
+                            });
+                        }
+                        Press::Slider => redraw = true,
+                        Press::Button => {}
+                    }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                    if let Some(action) = host.panel.release(x, y) {
+                    let drag = self.drag.take();
+                    if let Some(d) = &drag
+                        && d.moved
+                        && !d.live
+                    {
+                        self.move_panel(d.left + d.total.0, d.top + d.total.1, screen);
+                    }
+                    let Some(host) = &mut self.panel else {
+                        continue;
+                    };
+                    if drag.is_some_and(|d| d.moved) {
+                        host.panel.cancel_press();
+                        let s = &host.panel.settings;
+                        actions.push(PanelAction::Setting(Setting::Place {
+                            position: s.position,
+                            right: s.right,
+                            bottom: s.bottom,
+                        }));
+                    } else if let Some(action) = host.panel.release(x, y) {
                         actions.push(action);
                     }
                     host.panel.hover_at(x, y);
@@ -924,6 +1076,33 @@ impl PointerHandler for OverlayApp {
         if !self.resize_panel() && redraw {
             self.draw_panel();
         }
+    }
+}
+
+impl RelativePointerHandler for OverlayApp {
+    fn relative_pointer_motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &ZwpRelativePointerV1,
+        _: &wl_pointer::WlPointer,
+        event: RelativeMotionEvent,
+    ) {
+        let screen = self.screen_size();
+        let Some(drag) = &mut self.drag else { return };
+        if !drag.live {
+            return;
+        }
+        drag.total.0 += event.delta.0;
+        drag.total.1 += event.delta.1;
+        if !drag.moved && drag.total.0.hypot(drag.total.1) < DRAG_START {
+            return;
+        }
+        let first = !drag.moved;
+        drag.moved = true;
+        let (left, top) = (drag.left + drag.total.0, drag.top + drag.total.1);
+        self.move_panel(left, top, screen);
+        self.set_cursor(first);
     }
 }
 
@@ -1004,6 +1183,9 @@ pub fn run(
         cursor_shape: None,
         pointer_serial: 0,
         panel,
+        drag: None,
+        relative: RelativePointerState::bind(&globals, &qh),
+        relative_pointer: None,
     };
     event_queue
         .roundtrip(&mut app)
