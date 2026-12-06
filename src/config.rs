@@ -50,6 +50,8 @@ pub struct Config {
     pub engine: EngineConfig,
     #[serde(default)]
     pub overlay: OverlayConfig,
+    #[serde(default)]
+    pub panel: PanelConfig,
 }
 
 pub fn config_dir() -> Result<PathBuf> {
@@ -244,6 +246,8 @@ pub enum LabelPosition {
 pub struct OverlayConfig {
     pub label: LabelPosition,
     pub font_size: f64,
+    pub color: [u8; 3],
+    pub badge: bool,
 }
 
 impl Default for OverlayConfig {
@@ -251,6 +255,34 @@ impl Default for OverlayConfig {
         Self {
             label: LabelPosition::Left,
             font_size: 20.0,
+            color: [55, 57, 66],
+            badge: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Corner {
+    #[default]
+    TopRight,
+    BottomRight,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelConfig {
+    pub show: bool,
+    pub corner: Corner,
+    pub start_folded: bool,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            show: true,
+            corner: Corner::TopRight,
+            start_folded: true,
         }
     }
 }
