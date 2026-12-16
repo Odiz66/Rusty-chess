@@ -57,11 +57,12 @@ window. It shows the score; click it to open the panel. To move it, hold an
 empty spot of the panel (or the small button) and drag it anywhere; it stays on
 top and remembers where you leave it.
 
-The open panel has two tabs at the top, like a browser:
+The open panel has three tabs at the top, like a browser:
 
 **Rusty-chess** shows whose move it is, the best move, the opening and the
 score, with an eval bar next to it (your colour fills it from the bottom and it
 rises when you are winning, like the bar on chess.com), and Stockfish's top lines.
+A thin line moves along the bottom of the card while Stockfish is thinking.
 
 | Button | Does |
 |---|---|
@@ -75,13 +76,20 @@ rises when you are winning, like the bar on chess.com), and Stockfish's top line
 | Arrows | draw an arrow instead of the corner brackets |
 
 **Analysis** shows the score, the opening and the move number, your chances to
-win, draw or lose, a graph of the score over the whole game, how deep and fast
-Stockfish searched, and the top lines.
+win, draw or lose, a graph of the score over the whole game (light when you were
+better, dark when they were), how deep and fast Stockfish searched, and the
+moves of the game.
+
+**Terminal** shows what Rusty-chess and Stockfish are saying, like a terminal:
+the moves it saw and the best moves it found, and the commands it sends to
+Stockfish with everything Stockfish answers. Useful when Rusty-chess starts by
+itself at login and there is no terminal window to look at.
 
 The gear opens the settings, with three tabs: **Engine** (strength from 600 to
 3000 Elo or Max, think time, threads, memory), **Colours** (themes, and a
 palette for the panel, buttons, accent, text and hints) and **Panel** (score
-badge, start folded, put the panel back in the top right, Quit).
+badge, start folded, put the panel back in the top right, Quit, and which
+versions of Rusty-chess and Stockfish you have).
 
 Settings are saved straight away. The arrow at the top folds the panel. Below
 1320 Elo the strength is approximate: the lower it is, the more often
@@ -139,7 +147,8 @@ All the code is in `src/`:
 | `detection.rs` | straightens the board and recognises the pieces |
 | `tracking.rs` | follows the game move by move, using only legal moves |
 | `engine.rs` | talks to Stockfish |
-| `history.rs` | remembers the game and Stockfish's score for every move, for the graph |
+| `history.rs` | remembers the game and Stockfish's score for every move, for the graph and the move list |
+| `terminal.rs` | keeps the last lines from Rusty-chess and Stockfish for the Terminal tab |
 | `openings.rs` | names the opening from the moves played |
 | `openings.tsv` | the names of almost 3,900 openings, from the lichess opening list (public domain) |
 | `overlay.rs` | draws the brackets or arrows and the score on screen, and shows the panel |
