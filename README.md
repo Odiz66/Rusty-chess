@@ -78,7 +78,8 @@ A thin line moves along the bottom of the card while Stockfish is thinking.
 **Analysis** shows the score, the opening and the move number, your chances to
 win, draw or lose, a graph of the score over the whole game (light when you were
 better, dark when they were), how deep and fast Stockfish searched, and the
-moves of the game.
+moves of the game. **Copy PGN** copies the whole game, and **Open in lichess**
+opens it on the lichess analysis board in your browser.
 
 **Terminal** shows what Rusty-chess and Stockfish are saying, like a terminal:
 the moves it saw and the best moves it found, and the commands it sends to
@@ -88,8 +89,12 @@ itself at login and there is no terminal window to look at.
 The gear opens the settings, with three tabs: **Engine** (strength from 600 to
 3000 Elo or Max, think time, threads, memory), **Colours** (themes, and a
 palette for the panel, buttons, accent, text and hints) and **Panel** (score
-badge, start folded, put the panel back in the top right, Quit, and which
-versions of Rusty-chess and Stockfish you have).
+badge, start folded, save every game, open the saved games, put the panel back
+in the top right, Quit, and which versions of Rusty-chess and Stockfish you have).
+
+Every game is saved while you play, as a PGN file in `~/Documents/Rusty-chess games`
+(or `~/Rusty-chess games` if you have no Documents folder), named after the date
+and time it started (in UTC). Open them in lichess, chess.com or any chess program.
 
 Settings are saved straight away. The arrow at the top folds the panel. Below
 1320 Elo the strength is approximate: the lower it is, the more often
@@ -116,6 +121,7 @@ end)
 | Tilted 3D board | use `chess-helper calibrate --manual`; it may read less reliably |
 | You do not want the panel | start it with `chess-helper run --no-panel` |
 | `Could not copy: install wl-clipboard` | run `sudo pacman -S wl-clipboard` |
+| `Could not open the browser` or the folder | run `sudo pacman -S xdg-utils` |
 
 ## Update
 
@@ -149,6 +155,7 @@ All the code is in `src/`:
 | `engine.rs` | talks to Stockfish |
 | `history.rs` | remembers the game and Stockfish's score for every move, for the graph and the move list |
 | `terminal.rs` | keeps the last lines from Rusty-chess and Stockfish for the Terminal tab |
+| `games.rs` | saves every game as a PGN file, copies it and opens it on lichess |
 | `openings.rs` | names the opening from the moves played |
 | `openings.tsv` | the names of almost 3,900 openings, from the lichess opening list (public domain) |
 | `overlay.rs` | draws the brackets or arrows and the score on screen, and shows the panel |
