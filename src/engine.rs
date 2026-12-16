@@ -1,4 +1,5 @@
 use crate::config::EngineConfig;
+use crate::terminal::{self, Source};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
@@ -59,6 +60,16 @@ enum Message {
 pub struct Engine {
     tx: Sender<Message>,
     worker: Option<thread::JoinHandle<()>>,
+    name: String,
+}
+
+pub fn engine_name(lines: &[String]) -> String {
+    lines
+        .iter()
+        .find_map(|l| l.strip_prefix("id name "))
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Stockfish".to_string())
 }
 
 struct Process {
@@ -68,6 +79,7 @@ struct Process {
 
 impl Process {
     fn send(&mut self, command: &str) -> io::Result<()> {
+        terminal::push(Source::ToEngine, command);
         writeln!(self.stdin, "{command}")?;
         self.stdin.flush()
     }
@@ -97,13 +109,14 @@ fn spawn_process(path: &str) -> Result<(Process, std::process::ChildStdout)> {
     Ok((Process { child, stdin }, stdout))
 }
 
-fn wait_for(rx: &Receiver<Message>, prefix: &str, timeout: Duration) -> Result<()> {
+fn wait_for(rx: &Receiver<Message>, prefix: &str, timeout: Duration) -> Result<Vec<String>> {
     let deadline = Instant::now() + timeout;
+    let mut seen = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
-            Ok(Message::Line(line)) if line.starts_with(prefix) => return Ok(()),
-            Ok(Message::Line(_)) => {}
+            Ok(Message::Line(line)) if line.starts_with(prefix) => return Ok(seen),
+            Ok(Message::Line(line)) => seen.push(line),
             Ok(Message::Eof) => bail!("Stockfish exited during startup"),
             Ok(_) => {}
             Err(_) => bail!("Stockfish did not answer `{prefix}` in time"),
@@ -125,6 +138,7 @@ impl Engine {
                 for line in BufReader::new(stdout).lines() {
                     match line {
                         Ok(line) => {
+                            terminal::push(Source::FromEngine, &line);
                             if reader_tx.send(Message::Line(line)).is_err() {
                                 return;
                             }
@@ -135,8 +149,10 @@ impl Engine {
                 reader_tx.send(Message::Eof).ok();
             })?;
         process.send("uci")?;
-        wait_for(&rx, "uciok", Duration::from_secs(10))
-            .context("Stockfish did not start correctly")?;
+        let name = engine_name(
+            &wait_for(&rx, "uciok", Duration::from_secs(10))
+                .context("Stockfish did not start correctly")?,
+        );
         process.send(&format!(
             "setoption name Threads value {}",
             config.effective_threads().max(1)
@@ -161,7 +177,12 @@ impl Engine {
         Ok(Engine {
             tx,
             worker: Some(worker),
+            name,
         })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn plan(&self, requests: Vec<Request>) {
@@ -649,6 +670,17 @@ mod tests {
         assert_eq!(stats.hashfull, 60);
         assert!(parse_stats("info string NNUE evaluation using nn.nnue").is_none());
         assert!(parse_stats("info depth 20 currmove e2e4 currmovenumber 1").is_none());
+    }
+
+    #[test]
+    fn reads_the_engine_name() {
+        let lines = [
+            "Stockfish 17.1 by the Stockfish developers (see AUTHORS file)".to_string(),
+            "id name Stockfish 17.1".to_string(),
+            "id author the Stockfish developers".to_string(),
+        ];
+        assert_eq!(engine_name(&lines), "Stockfish 17.1");
+        assert_eq!(engine_name(&[]), "Stockfish");
     }
 
     #[test]
