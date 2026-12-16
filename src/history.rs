@@ -41,6 +41,7 @@ pub fn san_line(position: &Chess, uci: &[String], max: usize) -> String {
 pub struct Ply {
     pub position: Chess,
     pub eval: Option<Score>,
+    pub san: Option<String>,
 }
 
 impl Ply {
@@ -48,6 +49,7 @@ impl Ply {
         Ply {
             position,
             eval: None,
+            san: None,
         }
     }
 }
@@ -74,8 +76,11 @@ impl History {
         }
         let mut position = before.clone();
         for m in moves {
-            position.play_unchecked(*m);
-            self.plies.push(Ply::new(position.clone()));
+            let san = SanPlus::from_move_and_play_unchecked(&mut position, *m).to_string();
+            self.plies.push(Ply {
+                san: Some(san),
+                ..Ply::new(position.clone())
+            });
         }
         self.trim();
     }
@@ -106,6 +111,33 @@ impl History {
 
     pub fn positions(&self) -> impl DoubleEndedIterator<Item = &Chess> {
         self.plies.iter().map(|p| &p.position)
+    }
+
+    pub fn moves(&self, last: usize) -> Vec<String> {
+        let mut pairs: Vec<String> = Vec::new();
+        let mut open = false;
+        for ply in &self.plies {
+            let Some(san) = &ply.san else {
+                open = false;
+                continue;
+            };
+            let number = ply.position.fullmoves().get();
+            if ply.position.turn() == Color::Black {
+                pairs.push(format!("{number}. {san}"));
+                open = true;
+            } else {
+                match pairs.last_mut() {
+                    Some(pair) if open => {
+                        pair.push(' ');
+                        pair.push_str(san);
+                    }
+                    _ => pairs.push(format!("{}... {san}", number.saturating_sub(1).max(1))),
+                }
+                open = false;
+            }
+        }
+        let skip = pairs.len().saturating_sub(last);
+        pairs.split_off(skip)
     }
 
     pub fn graph(&self, user: Color) -> Vec<f32> {
@@ -169,6 +201,30 @@ mod tests {
         assert!(history.plies[0].eval.is_some());
         history.jumped(&after);
         assert_eq!(history.plies.len(), 2);
+    }
+
+    #[test]
+    fn the_move_list_pairs_white_and_black() {
+        let start = Chess::default();
+        let mut history = History::default();
+        history.restart(&start);
+        let mut position = start.clone();
+        let mut moves = Vec::new();
+        for uci in ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5"] {
+            let m = play(&position, uci);
+            position.play_unchecked(m);
+            moves.push(m);
+        }
+        history.moved(&start, &moves);
+        assert_eq!(history.moves(10), vec!["1. e4 e5", "2. Nf3 Nc6", "3. Bb5"]);
+        assert_eq!(history.moves(1), vec!["3. Bb5"]);
+        let mut after = position.clone();
+        let reply = play(&after, "a7a6");
+        after.play_unchecked(reply);
+        let mut resumed = History::default();
+        resumed.restart(&position);
+        resumed.moved(&position, &[reply]);
+        assert_eq!(resumed.moves(10), vec!["3... a6"]);
     }
 
     #[test]
