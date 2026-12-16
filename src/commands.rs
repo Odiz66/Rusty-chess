@@ -7,10 +7,10 @@ use crate::history::{History, for_color, san_line};
 use crate::ipc::Command;
 use crate::overlay::{Mark, OverlayMsg, Scene};
 use crate::panel::{
-    Health, PanelAction, PanelStatus, Setting, TopLine, memory_label, seconds_label,
+    Action, Health, PanelAction, PanelStatus, Setting, TopLine, memory_label, seconds_label,
 };
 use crate::tracking::{TrackEvent, Tracker, equals_board, observation, rotated};
-use crate::{calibration, detection, ipc, openings, overlay, say, terminal, warning};
+use crate::{calibration, detection, games, ipc, openings, overlay, say, terminal, warning};
 use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
 use shakmaty::fen::Fen;
@@ -436,6 +436,7 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool, no_panel: bool) -> Resu
             let event = match action {
                 PanelAction::Command(command) => Event::Command(command, None),
                 PanelAction::Setting(setting) => Event::Setting(setting),
+                PanelAction::Do(action) => Event::Action(action),
             };
             panel_tx.send(event).ok();
         }) as Box<dyn Fn(PanelAction)>
@@ -481,6 +482,7 @@ enum Event {
     Engine(EngineEvent),
     Command(Command, Option<mpsc::Sender<String>>),
     Setting(Setting),
+    Action(Action),
 }
 
 const CALIBRATE_DELAY: Duration = Duration::from_millis(400);
@@ -533,6 +535,7 @@ struct Session {
     relearn_allowed: bool,
     last_score: Option<Score>,
     history: History,
+    game_file: Option<PathBuf>,
     frames: VecDeque<Instant>,
     watching: bool,
     events: mpsc::Sender<Event>,
@@ -582,6 +585,7 @@ impl Session {
             relearn_allowed: true,
             last_score: None,
             history: History::default(),
+            game_file: None,
             frames: VecDeque::new(),
             watching: true,
             events,
@@ -860,6 +864,7 @@ impl Session {
             Setting::StartFolded(folded) => panel.start_folded = folded,
             Setting::Lines(lines) => self.config.engine.lines = lines,
             Setting::Arrows(arrows) => self.config.overlay.arrows = arrows,
+            Setting::SaveGames(save) => panel.save_games = save,
             Setting::Place {
                 position,
                 right,
@@ -996,6 +1001,7 @@ impl Session {
             TrackEvent::Nothing => return,
             TrackEvent::Moved(moves) => {
                 self.history.moved(before, &moves);
+                self.save_game();
                 let mut pos = before.clone();
                 let names: Vec<String> = moves
                     .iter()
@@ -1010,12 +1016,14 @@ impl Session {
             TrackEvent::NewGame => {
                 self.last_score = None;
                 self.history.restart(self.tracker.position());
+                self.game_file = None;
                 say!("New game, you play {}", self.tracker.side().name());
                 self.engine.new_game();
             }
             TrackEvent::SideChanged(side) => {
                 self.last_score = None;
                 self.history.restart(self.tracker.position());
+                self.game_file = None;
                 say!("New game, you play {}", side.name());
                 self.engine.new_game();
                 self.save_side(side);
@@ -1138,15 +1146,71 @@ impl Session {
         (true, reply)
     }
 
+    fn pgn(&self) -> Option<String> {
+        let game = self.history.game()?;
+        Some(games::pgn(
+            &game,
+            self.tracker.side().color(),
+            &games::now().date,
+            openings::name_of(self.history.positions()),
+        ))
+    }
+
+    fn save_game(&mut self) {
+        if !self.config.panel.save_games {
+            return;
+        }
+        let Some(text) = self.pgn() else { return };
+        let dir = games::games_dir();
+        let path = self
+            .game_file
+            .get_or_insert_with(|| dir.join(format!("{}.pgn", games::now().file)))
+            .clone();
+        let written = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text));
+        if let Err(e) = written {
+            warning!(
+                "warning: could not save the game to {}: {e}",
+                path.display()
+            );
+            self.config.panel.save_games = false;
+        }
+    }
+
+    fn action(&mut self, action: Action) {
+        match action {
+            Action::CopyPgn => match self.pgn() {
+                Some(text) if games::copy(&text) => self.set_notice("Copied the game (PGN)"),
+                Some(_) => self.set_notice("Could not copy: install wl-clipboard"),
+                None => self.set_notice("No moves to copy yet"),
+            },
+            Action::OpenLichess => {
+                let url = games::lichess_url(
+                    self.history.game().as_ref(),
+                    &self.tracker.fen(),
+                    self.tracker.side().color(),
+                );
+                if games::open(&url) {
+                    self.set_notice("Opened the game on lichess");
+                } else {
+                    self.set_notice("Could not open the browser (xdg-open)");
+                }
+            }
+            Action::OpenGames => {
+                let dir = games::games_dir();
+                std::fs::create_dir_all(&dir).ok();
+                if games::open(&dir.to_string_lossy()) {
+                    self.set_notice("Opened the saved games folder");
+                } else {
+                    self.set_notice("Could not open the folder (xdg-open)");
+                }
+            }
+        }
+        self.publish();
+    }
+
     fn copy_fen(&mut self) -> String {
         let fen = self.tracker.fen();
-        let copied = std::process::Command::new("wl-copy")
-            .arg(&fen)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let copied = games::copy(&fen);
         if copied {
             self.set_notice("Copied the position (FEN)");
         } else {
@@ -1319,6 +1383,7 @@ fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
             Ok(Event::Engine(EngineEvent::Analysis(a))) => session.analysis(a),
             Ok(Event::Engine(EngineEvent::Failed(message))) => return Err(anyhow!(message)),
             Ok(Event::Setting(setting)) => session.setting(setting),
+            Ok(Event::Action(action)) => session.action(action),
             Ok(Event::Command(command, reply)) => {
                 let (keep_going, text) = session.command(command);
                 match reply {
