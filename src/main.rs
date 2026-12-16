@@ -9,6 +9,7 @@ mod ipc;
 mod openings;
 mod overlay;
 mod panel;
+mod terminal;
 mod tracking;
 
 use std::io::IsTerminal;
