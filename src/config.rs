@@ -279,6 +279,7 @@ pub struct PanelConfig {
     pub buttons: [u8; 3],
     pub highlight: [u8; 3],
     pub text: [u8; 3],
+    pub save_games: bool,
 }
 
 impl Default for PanelConfig {
@@ -293,6 +294,7 @@ impl Default for PanelConfig {
             buttons: [44, 44, 44],
             highlight: [230, 230, 230],
             text: [240, 240, 240],
+            save_games: true,
         }
     }
 }
