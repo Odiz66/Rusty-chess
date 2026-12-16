@@ -326,10 +326,18 @@ pub fn load_font(pattern: &str) -> Option<FontArc> {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
     ];
-    let order = if pattern.contains("bold") {
-        bold.iter().chain(regular.iter())
+    let mono = [
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    ];
+    let order: Vec<&&str> = if pattern.contains("mono") {
+        mono.iter().chain(regular.iter()).collect()
+    } else if pattern.contains("bold") {
+        bold.iter().chain(regular.iter()).collect()
     } else {
-        regular.iter().chain(bold.iter())
+        regular.iter().chain(bold.iter()).collect()
     };
     for path in order {
         candidates.push(PathBuf::from(path));
@@ -1283,6 +1291,7 @@ impl PointerHandler for OverlayApp {
         if !self.resize_panel() && redraw {
             self.draw_panel();
         }
+        self.schedule_animation();
     }
 }
 
