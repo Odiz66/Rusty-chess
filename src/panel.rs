@@ -2,7 +2,9 @@ use crate::config::{Config, EngineConfig, Side};
 use crate::engine::Stats;
 use crate::ipc::Command;
 use crate::overlay::{load_font, rounded_rect, solid};
+use crate::terminal::{LogLine, Source};
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
+use std::time::Instant;
 use tiny_skia::{FillRule, LineCap, LineJoin, PathBuilder, Pixmap, Stroke, Transform};
 
 const GREEN: [u8; 3] = [80, 200, 120];
@@ -38,6 +40,22 @@ const SETTINGS_HEIGHT: u32 = 560;
 const LINE_ROW: f32 = 40.0;
 
 const MAX_LINES: u32 = 3;
+
+const MOVES_H: f32 = 58.0;
+
+const PROGRAM_ROWS: usize = 9;
+
+const LOG_ROW: f32 = 16.0;
+
+const LOG_PX: f32 = 11.0;
+
+const TERMINAL_BACK: [u8; 3] = [12, 12, 14];
+
+const TERMINAL_TEXT: [u8; 3] = [222, 224, 228];
+
+const TERMINAL_DIM: [u8; 3] = [132, 136, 146];
+
+const TERMINAL_SENT: [u8; 3] = [120, 176, 255];
 
 const BAR_W: f32 = 14.0;
 
@@ -272,6 +290,11 @@ pub struct PanelStatus {
     pub wdl: Option<[u32; 3]>,
     pub graph: Vec<f32>,
     pub stats: Option<Stats>,
+    pub log: Vec<LogLine>,
+    pub engine_log: Vec<LogLine>,
+    pub engine_name: String,
+    pub thinking: bool,
+    pub moves: Vec<String>,
     pub board: Option<u32>,
     pub fps: Option<u32>,
     pub engine: String,
@@ -298,6 +321,11 @@ impl PanelStatus {
             wdl: None,
             graph: Vec::new(),
             stats: None,
+            log: Vec::new(),
+            engine_log: Vec::new(),
+            engine_name: "Stockfish".to_string(),
+            thinking: false,
+            moves: Vec::new(),
             board: None,
             fps: None,
             engine: String::new(),
@@ -341,9 +369,14 @@ pub enum View {
 pub enum Page {
     Play,
     Analysis,
+    Terminal,
 }
 
-const PAGES: [(Page, &str); 2] = [(Page::Play, "Rusty-chess"), (Page::Analysis, "Analysis")];
+const PAGES: [(Page, &str); 3] = [
+    (Page::Play, "Rusty-chess"),
+    (Page::Analysis, "Analysis"),
+    (Page::Terminal, "Terminal"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Press {
@@ -473,6 +506,31 @@ pub fn hash_label(permille: u32) -> String {
     }
 }
 
+fn score_chip(score: &str) -> ([u8; 3], [u8; 3]) {
+    let level = score.trim_start_matches(['+', '-']);
+    if level == "0.0" {
+        (mix(BAR_LIGHT, BAR_DARK, 0.5), WHITE)
+    } else if score.starts_with('-') {
+        (BAR_DARK, WHITE)
+    } else {
+        (BAR_LIGHT, INK)
+    }
+}
+
+fn tail_rows(ui: &Ui, pairs: &[String], style: Style, max: f32, rows: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut end = pairs.len();
+    while end > 0 && out.len() < rows {
+        let mut start = end - 1;
+        while start > 0 && ui.width_of(&pairs[start - 1..end].join("  "), style) <= max {
+            start -= 1;
+        }
+        out.insert(0, ui.fit(&pairs[start..end].join("  "), style, max));
+        end = start;
+    }
+    out
+}
+
 fn page_height(lines: u32) -> u32 {
     550 + LINE_ROW as u32 * (lines.clamp(1, MAX_LINES) - 1)
 }
@@ -566,6 +624,7 @@ enum Align {
 struct Style {
     px: f32,
     bold: bool,
+    mono: bool,
     color: [u8; 3],
     align: Align,
 }
@@ -575,9 +634,15 @@ impl Style {
         Style {
             px,
             bold,
+            mono: false,
             color,
             align: Align::Left,
         }
+    }
+
+    fn mono(mut self) -> Style {
+        self.mono = true;
+        self
     }
 
     fn align(mut self, align: Align) -> Style {
@@ -602,6 +667,8 @@ enum Icon {
     Lines,
     Copy,
     Arrow,
+    Chart,
+    Prompt,
 }
 
 struct Ui<'a> {
@@ -609,6 +676,7 @@ struct Ui<'a> {
     scale: f32,
     bold: Option<&'a FontArc>,
     regular: Option<&'a FontArc>,
+    mono: Option<&'a FontArc>,
     hover: Option<Target>,
     targets: Vec<(Area, Target)>,
     c: Shades,
@@ -692,6 +760,12 @@ impl Ui<'_> {
         }
     }
 
+    fn card(&mut self, a: Area, radius: f32) {
+        let (card, edge) = (self.c.card, mix(self.c.card, self.c.text, 0.08));
+        self.fill(a, radius, card);
+        self.frame(a, radius, edge, 1.0);
+    }
+
     fn circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3]) {
         let mut pb = PathBuilder::new();
         pb.push_circle(cx, cy, r);
@@ -729,8 +803,10 @@ impl Ui<'_> {
         self.path_fill(pb, color);
     }
 
-    fn font(&self, bold: bool) -> Option<&FontArc> {
-        if bold {
+    fn font(&self, style: Style) -> Option<&FontArc> {
+        if style.mono {
+            self.mono.or(self.regular)
+        } else if style.bold {
             self.bold.or(self.regular)
         } else {
             self.regular.or(self.bold)
@@ -738,7 +814,7 @@ impl Ui<'_> {
     }
 
     fn width_of(&self, text: &str, style: Style) -> f32 {
-        self.font(style.bold)
+        self.font(style)
             .map_or(0.0, |f| text_width(f, text, style.px))
     }
 
@@ -786,7 +862,7 @@ impl Ui<'_> {
     }
 
     fn text(&mut self, text: &str, x: f32, baseline: f32, style: Style) {
-        let Some(font) = self.font(style.bold).cloned() else {
+        let Some(font) = self.font(style).cloned() else {
             return;
         };
         let width = text_width(&font, text, style.px);
@@ -951,6 +1027,27 @@ impl Ui<'_> {
                     w,
                 );
             }
+            Icon::Chart => {
+                self.line(
+                    &[
+                        (cx - 7.0, cy + 5.0),
+                        (cx - 3.0, cy),
+                        (cx + 1.0, cy + 2.5),
+                        (cx + 7.0, cy - 5.0),
+                    ],
+                    color,
+                    2.0,
+                );
+                self.line(&[(cx - 7.5, cy + 7.5), (cx + 7.5, cy + 7.5)], color, 1.6);
+            }
+            Icon::Prompt => {
+                self.line(
+                    &[(cx - 7.0, cy - 4.0), (cx - 3.0, cy), (cx - 7.0, cy + 4.0)],
+                    color,
+                    2.0,
+                );
+                self.line(&[(cx - 1.0, cy + 5.0), (cx + 7.0, cy + 5.0)], color, 2.0);
+            }
             Icon::Arrow => {
                 self.line(&[(cx - 7.0, cy + 7.0), (cx + 6.0, cy - 6.0)], color, w);
                 self.line(
@@ -1088,12 +1185,14 @@ pub struct Panel {
     pub settings: PanelSettings,
     bold: Option<FontArc>,
     regular: Option<FontArc>,
+    mono: Option<FontArc>,
     targets: Vec<(Area, Target)>,
     hover: Option<Target>,
     pressed: Option<Target>,
     slider: Option<Area>,
     sliding: Option<u32>,
     shown_eval: f32,
+    thinking_since: Option<Instant>,
 }
 
 impl Panel {
@@ -1111,12 +1210,14 @@ impl Panel {
             settings,
             bold: load_font("sans-serif:bold"),
             regular: load_font("sans-serif"),
+            mono: load_font("monospace"),
             targets: Vec::new(),
             hover: None,
             pressed: None,
             slider: None,
             sliding: None,
             shown_eval: 0.5,
+            thinking_since: None,
         }
     }
 
@@ -1124,8 +1225,12 @@ impl Panel {
         self.status.eval.unwrap_or(0.5).clamp(0.0, 1.0)
     }
 
+    fn shows_thinking(&self) -> bool {
+        self.status.thinking && self.view == View::Open && self.page == Page::Play
+    }
+
     pub fn animating(&self) -> bool {
-        (self.shown_eval - self.target_eval()).abs() > BAR_SETTLED
+        (self.shown_eval - self.target_eval()).abs() > BAR_SETTLED || self.shows_thinking()
     }
 
     pub fn animate(&mut self) -> bool {
@@ -1133,7 +1238,7 @@ impl Panel {
         self.shown_eval += (target - self.shown_eval) * 0.22;
         if (self.shown_eval - target).abs() <= BAR_SETTLED {
             self.shown_eval = target;
-            return false;
+            return self.shows_thinking();
         }
         true
     }
@@ -1150,6 +1255,11 @@ impl Panel {
         if self.status == status {
             return false;
         }
+        self.thinking_since = if status.thinking {
+            self.thinking_since.or_else(|| Some(Instant::now()))
+        } else {
+            None
+        };
         self.status = status;
         true
     }
@@ -1289,11 +1399,13 @@ impl Panel {
         )?;
         let bold = self.bold.clone();
         let regular = self.regular.clone();
+        let mono = self.mono.clone();
         let mut ui = Ui {
             pixmap,
             scale,
             bold: bold.as_ref(),
             regular: regular.as_ref(),
+            mono: mono.as_ref(),
             hover: self.hover,
             targets: Vec::new(),
             c: shades(&self.settings.colors),
@@ -1314,6 +1426,7 @@ impl Panel {
                 match self.page {
                     Page::Play => self.draw_play(&mut ui),
                     Page::Analysis => self.draw_analysis(&mut ui, h as f32),
+                    Page::Terminal => self.draw_terminal(&mut ui, h as f32),
                 }
             }
             View::Settings => {
@@ -1387,26 +1500,35 @@ impl Panel {
         let c = ui.c;
         ui.fill(Area::new(1.0, 1.0, w - 2.0, STRIP + 20.0), 17.0, c.strip);
         ui.fill(Area::new(1.0, STRIP, w - 2.0, 22.0), 0.0, c.bg);
-        let label_style = |on: bool| Style::new(13.0, true, if on { c.text } else { c.dim });
-        let icon_w = 20.0;
-        let text_ws: Vec<f32> = PAGES
-            .iter()
-            .map(|(_, name)| ui.width_of(name, label_style(true)))
-            .collect();
-        let room = w - 84.0 - 10.0 - 2.0 * (PAGES.len() as f32 - 1.0);
+        let icon_w = 18.0;
+        let gap = 5.0;
+        let min_pad = 12.0;
+        let tabs = PAGES.len() as f32;
+        let room = w - 80.0 - 10.0 - gap * (tabs - 1.0);
+        let widths = |ui: &Ui, px: f32| -> Vec<f32> {
+            PAGES
+                .iter()
+                .map(|(_, name)| ui.width_of(name, Style::new(px, true, c.text)))
+                .collect()
+        };
+        let mut px = 13.0;
+        while px > 10.5 && widths(ui, px).iter().sum::<f32>() + tabs * (icon_w + min_pad) > room {
+            px -= 0.5;
+        }
+        let label_style = |on: bool| Style::new(px, true, if on { c.text } else { c.dim });
+        let text_ws = widths(ui, px);
         let pad =
-            ((room - icon_w - text_ws.iter().sum::<f32>()) / PAGES.len() as f32).clamp(10.0, 28.0);
+            ((room - icon_w * tabs - text_ws.iter().sum::<f32>()) / tabs).clamp(min_pad, 28.0);
         let mut x = 10.0;
         let mut previous_active = true;
         for ((page, name), text_w) in PAGES.iter().zip(&text_ws) {
             let (page, name) = (*page, *name);
             let on = active == Some(page);
             let style = label_style(on);
-            let icon = page == Page::Play;
-            let tw = text_w + pad + if icon { icon_w } else { 0.0 };
+            let tw = text_w + pad + icon_w;
             let target = Target::Page(page);
             if on {
-                let r = 9.0;
+                let r = 6.0;
                 ui.fill(Area::new(x, 7.0, tw, STRIP), 10.0, c.bg);
                 ui.fill(Area::new(x - r, STRIP - r, r, r), 0.0, c.bg);
                 ui.circle(x - r, STRIP - r, r, c.strip);
@@ -1419,20 +1541,21 @@ impl Panel {
                 }
                 if !previous_active {
                     let sep = mix(c.strip, c.text, 0.18);
-                    ui.line(&[(x - 1.0, 17.0), (x - 1.0, 33.0)], sep, 1.0);
+                    ui.line(&[(x - gap / 2.0, 17.0), (x - gap / 2.0, 33.0)], sep, 1.0);
                 }
             }
             previous_active = on;
-            let mut tx = x + pad / 2.0;
-            if icon {
-                let ink = if on { c.text } else { c.dim };
-                ui.king(tx + 7.0, 26.0, 0.72, ink);
-                tx += icon_w;
+            let tx = x + pad / 2.0;
+            let ink = if on { c.text } else { c.dim };
+            match page {
+                Page::Play => ui.king(tx + 7.0, 26.0, 0.72, ink),
+                Page::Analysis => ui.icon(Icon::Chart, tx + 7.0, 25.5, ink),
+                Page::Terminal => ui.icon(Icon::Prompt, tx + 7.0, 25.5, ink),
             }
-            ui.text(name, tx, 30.0, style);
+            ui.text(name, tx + icon_w, 30.0, style);
             ui.targets
                 .push((Area::new(x, 7.0, tw, STRIP - 7.0), target));
-            x += tw + 2.0;
+            x += tw + gap;
         }
         let settings_on = active.is_none();
         let gear = Area::new(w - 76.0, 7.0, 32.0, 32.0);
@@ -1449,15 +1572,15 @@ impl Panel {
         ui.caps("TOP LINES", 18.0, y);
         for i in 0..self.settings.lines.clamp(1, MAX_LINES) as usize {
             let row = Area::new(16.0, y + 10.0 + i as f32 * LINE_ROW, w - 32.0, 34.0);
-            ui.fill(row, 10.0, c.card);
+            ui.card(row, 10.0);
             match self.status.lines.get(i) {
                 Some(line) => {
-                    ui.text(
-                        &line.score,
-                        row.x + 14.0,
-                        row.y + 22.5,
-                        Style::new(14.0, true, c.text),
-                    );
+                    let chip = Area::new(row.x + 7.0, row.y + 6.0, 54.0, 22.0);
+                    let (back, ink) = score_chip(&line.score);
+                    ui.fill(chip, 7.0, back);
+                    let score = Style::new(12.5, true, ink).align(Align::Center);
+                    let label = ui.fit(&line.score, score, chip.w - 6.0);
+                    ui.text(&label, chip.x + chip.w / 2.0, chip.y + 15.5, score);
                     let style = Style::new(14.0, false, mix(c.text, c.dim, 0.35));
                     let moves = ui.fit(&line.moves, style, row.w - 84.0);
                     ui.text(&moves, row.x + 72.0, row.y + 22.5, style);
@@ -1495,7 +1618,24 @@ impl Panel {
             1.0,
         );
         ui.frame(bar, 5.0, c.line, 1.0);
-        ui.fill(card, 14.0, c.card);
+        ui.card(card, 14.0);
+        if self.shows_thinking() {
+            let track = Area::new(card.x + 16.0, card.y + card.h - 7.0, card.w - 32.0, 2.5);
+            let t = self
+                .thinking_since
+                .map_or(0.0, |since| since.elapsed().as_secs_f32());
+            let segment = track.w * 0.3;
+            let start = track.x - segment + (t / 1.1).fract() * (track.w + segment);
+            let left = start.max(track.x);
+            let right = (start + segment).min(track.x + track.w);
+            if right - left > 1.0 {
+                ui.fill(
+                    Area::new(left, track.y, right - left, track.h),
+                    1.25,
+                    c.accent,
+                );
+            }
+        }
         ui.circle(34.0, top + 23.0, 6.0, self.health_color(&c));
         let state = ui.fit(
             &self.status.state,
@@ -1657,7 +1797,8 @@ impl Panel {
         ui.text(&board, 18.0, footer, small);
         let engine = ui.fit(
             &format!(
-                "Stockfish: {} · {}",
+                "{}: {} · {}",
+                self.status.engine_name,
                 elo_label(self.settings.elo),
                 self.status.engine
             ),
@@ -1679,7 +1820,7 @@ impl Panel {
         let c = ui.c;
         let top = STRIP + 12.0;
         let card = Area::new(16.0, top, w - 32.0, 112.0);
-        ui.fill(card, 14.0, c.card);
+        ui.card(card, 14.0);
         let big = Style::new(34.0, true, c.text);
         let label = self.status.label.clone().unwrap_or_else(|| "-".to_string());
         ui.text(&label, card.x + 18.0, card.y + 46.0, big);
@@ -1754,9 +1895,7 @@ impl Panel {
             4.0,
             self.health_color(&c),
         );
-        let n = self.settings.lines.clamp(1, MAX_LINES) as f32;
-        let graph_h =
-            height - (graph_label + 10.0) - 12.0 - 64.0 - 26.0 - 10.0 - n * LINE_ROW - 12.0;
+        let graph_h = height - (graph_label + 10.0) - 12.0 - 64.0 - 26.0 - 10.0 - MOVES_H - 14.0;
         let graph = Area::new(16.0, graph_label + 10.0, w - 32.0, graph_h.max(60.0));
         self.draw_graph(ui, graph);
         let tiles_y = graph.y + graph.h + 12.0;
@@ -1773,7 +1912,7 @@ impl Panel {
         ];
         for (i, (name, value)) in values.iter().enumerate() {
             let tile = Area::new(16.0 + i as f32 * (tw + 8.0), tiles_y, tw, 64.0);
-            ui.fill(tile, 12.0, c.card);
+            ui.card(tile, 12.0);
             ui.text(
                 name,
                 tile.x + 12.0,
@@ -1784,18 +1923,39 @@ impl Panel {
             let value = ui.fit(value.as_deref().unwrap_or("-"), style, tile.w - 18.0);
             ui.text(&value, tile.x + 12.0, tile.y + 50.0, style);
         }
-        self.draw_lines(ui, tiles_y + 64.0 + 26.0);
+        self.draw_moves(ui, tiles_y + 64.0 + 26.0);
+    }
+
+    fn draw_moves(&self, ui: &mut Ui, y: f32) {
+        let w = WIDTH;
+        let c = ui.c;
+        ui.caps("MOVES", 18.0, y);
+        let area = Area::new(16.0, y + 10.0, w - 32.0, MOVES_H);
+        ui.card(area, 12.0);
+        let style = Style::new(13.0, false, c.text);
+        if self.status.moves.is_empty() {
+            let dim = Style::new(12.5, false, c.dim);
+            ui.text(
+                "The moves show here as the game goes on",
+                area.x + 14.0,
+                area.y + 23.0,
+                dim,
+            );
+            return;
+        }
+        let rows = tail_rows(ui, &self.status.moves, style, area.w - 28.0, 2);
+        let count = rows.len();
+        for (i, row) in rows.iter().enumerate() {
+            let ink = if i + 1 == count { c.text } else { c.dim };
+            let baseline = area.y + 23.0 + (i + 2 - count) as f32 * 20.0;
+            ui.text(row, area.x + 14.0, baseline, Style::new(13.0, false, ink));
+        }
     }
 
     fn draw_graph(&self, ui: &mut Ui, area: Area) {
         let c = ui.c;
-        ui.fill(area, 14.0, c.card);
+        ui.card(area, 14.0);
         let mid = area.y + area.h / 2.0;
-        ui.line(
-            &[(area.x + 8.0, mid), (area.x + area.w - 8.0, mid)],
-            c.line,
-            1.0,
-        );
         let points = &self.status.graph;
         if points.len() < 2 {
             ui.text(
@@ -1820,13 +1980,84 @@ impl Panel {
                 )
             })
             .collect();
-        let mut shape = vec![(x0, mid)];
-        shape.extend(curve.iter().copied());
-        shape.push((x0 + span, mid));
-        ui.polygon(&shape, mix(c.card, c.text, 0.16));
+        for quarter in [0.25, 0.75] {
+            let y = area.y + 12.0 + (area.h - 24.0) * quarter;
+            ui.line(
+                &[(area.x + 8.0, y), (area.x + area.w - 8.0, y)],
+                mix(c.card, c.line, 0.5),
+                1.0,
+            );
+        }
+        let (mine, theirs) = self.bar_colors();
+        for (better, color) in [(true, mine), (false, theirs)] {
+            let mut shape = vec![(x0, mid)];
+            shape.extend(
+                curve
+                    .iter()
+                    .map(|&(x, y)| (x, if better { y.min(mid) } else { y.max(mid) })),
+            );
+            shape.push((x0 + span, mid));
+            ui.polygon(&shape, mix(c.card, color, 0.42));
+        }
+        ui.line(
+            &[(area.x + 8.0, mid), (area.x + area.w - 8.0, mid)],
+            c.line,
+            1.0,
+        );
         ui.line(&curve, c.text, 2.0);
+        let small = Style::new(10.5, true, c.dim);
+        ui.text("You", area.x + 12.0, area.y + 18.0, small);
+        ui.text("Them", area.x + 12.0, area.y + area.h - 9.0, small);
         if let Some((x, y)) = curve.last() {
             ui.circle(*x, *y, 5.0, self.health_color(&c));
+        }
+    }
+
+    fn draw_terminal(&self, ui: &mut Ui, height: f32) {
+        let w = WIDTH;
+        let top = STRIP + 12.0;
+        ui.caps("RUSTY-CHESS", 18.0, top + 14.0);
+        let program = Area::new(
+            16.0,
+            top + 24.0,
+            w - 32.0,
+            PROGRAM_ROWS as f32 * LOG_ROW + 18.0,
+        );
+        self.draw_log(ui, program, &self.status.log, "Nothing printed yet");
+        let label = program.y + program.h + 28.0;
+        ui.caps("STOCKFISH", 18.0, label);
+        let engine = Area::new(16.0, label + 10.0, w - 32.0, height - label - 10.0 - 16.0);
+        self.draw_log(
+            ui,
+            engine,
+            &self.status.engine_log,
+            "Stockfish has not said anything yet",
+        );
+    }
+
+    fn draw_log(&self, ui: &mut Ui, area: Area, lines: &[LogLine], empty: &str) {
+        ui.fill(area, 12.0, TERMINAL_BACK);
+        let rows = ((area.h - 18.0) / LOG_ROW).floor().max(1.0) as usize;
+        let shown = &lines[lines.len().saturating_sub(rows)..];
+        if shown.is_empty() {
+            let style = Style::new(LOG_PX, false, TERMINAL_DIM).mono();
+            ui.text(empty, area.x + 12.0, area.y + 9.0 + LOG_ROW - 4.0, style);
+            return;
+        }
+        for (i, line) in shown.iter().enumerate() {
+            let (color, text) = match line.source {
+                Source::Program => (TERMINAL_TEXT, line.text.clone()),
+                Source::Warning => (ORANGE, line.text.clone()),
+                Source::ToEngine => (TERMINAL_SENT, format!("> {}", line.text)),
+                Source::FromEngine if line.text.starts_with("bestmove") => {
+                    (GREEN, line.text.clone())
+                }
+                Source::FromEngine => (TERMINAL_DIM, line.text.clone()),
+            };
+            let style = Style::new(LOG_PX, false, color).mono();
+            let text = ui.fit(&text, style, area.w - 24.0);
+            let baseline = area.y + 9.0 + (i + 1) as f32 * LOG_ROW - 4.0;
+            ui.text(&text, area.x + 12.0, baseline, style);
         }
     }
 
@@ -2127,9 +2358,19 @@ impl Panel {
         );
         ui.targets.push((quit, target));
         ui.text(
+            &format!(
+                "Rusty-chess {} · {}",
+                env!("CARGO_PKG_VERSION"),
+                self.status.engine_name
+            ),
+            w / 2.0,
+            490.0 + dy,
+            Style::new(12.0, true, c.text).align(Align::Center),
+        );
+        ui.text(
             "Saved in ~/.config/chess-helper/config.toml",
             w / 2.0,
-            500.0 + dy,
+            508.0 + dy,
             Style::new(11.5, false, c.dim).align(Align::Center),
         );
     }
@@ -2201,7 +2442,7 @@ mod tests {
     fn tabs_switch_pages_like_a_browser() {
         let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
         panel.view = View::Open;
-        for page in [Page::Analysis, Page::Play] {
+        for page in [Page::Analysis, Page::Terminal, Page::Play] {
             assert_eq!(click(&mut panel, Target::Page(page)), None);
             assert_eq!(panel.page, page);
             assert_eq!(panel.size(), (380, 550));
@@ -2452,6 +2693,7 @@ mod tests {
             scale: 1.0,
             bold: panel.bold.as_ref(),
             regular: panel.regular.as_ref(),
+            mono: panel.mono.as_ref(),
             hover: None,
             targets: Vec::new(),
             c: shades(&THEMES[0].1),
@@ -2486,6 +2728,34 @@ mod tests {
         ];
         status.wdl = Some([460, 410, 130]);
         status.graph = vec![0.5, 0.55, 0.48, 0.6, 0.72];
+        status.log = vec![
+            LogLine {
+                source: Source::Program,
+                text: "Move: e4".to_string(),
+            },
+            LogLine {
+                source: Source::Warning,
+                text: "warning: capture failed because this line is far too long to fit"
+                    .to_string(),
+            },
+        ];
+        status.engine_log = (0..40)
+            .map(|i| LogLine {
+                source: match i % 3 {
+                    0 => Source::ToEngine,
+                    1 => Source::FromEngine,
+                    _ => Source::FromEngine,
+                },
+                text: if i % 3 == 2 {
+                    "bestmove e2e4 ponder e7e5".to_string()
+                } else {
+                    format!(
+                        "info depth {i} seldepth 30 multipv 1 score cp 35 nodes 123456 pv e2e4 e7e5"
+                    )
+                },
+            })
+            .collect();
+        status.moves = (1..30).map(|n| format!("{n}. e4 e5")).collect();
         status.stats = Some(Stats {
             depth: 24,
             seldepth: 31,
@@ -2510,6 +2780,7 @@ mod tests {
             (View::Folded, Page::Play, Tab::Engine),
             (View::Open, Page::Play, Tab::Engine),
             (View::Open, Page::Analysis, Tab::Engine),
+            (View::Open, Page::Terminal, Tab::Engine),
             (View::Settings, Page::Play, Tab::Engine),
             (View::Settings, Page::Play, Tab::Colours),
             (View::Settings, Page::Play, Tab::Panel),
