@@ -4,6 +4,7 @@ mod commands;
 mod config;
 mod detection;
 mod engine;
+mod games;
 mod history;
 mod ipc;
 mod openings;
