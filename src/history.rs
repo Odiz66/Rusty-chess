@@ -1,7 +1,9 @@
 use crate::engine::{PvLine, Score};
+use crate::games::Game;
+use shakmaty::fen::Fen;
 use shakmaty::san::SanPlus;
 use shakmaty::uci::UciMove;
-use shakmaty::{Chess, Color, Move, Position};
+use shakmaty::{Chess, Color, EnPassantMode, Move, Position};
 
 const HISTORY_LIMIT: usize = 600;
 
@@ -140,6 +142,40 @@ impl History {
         pairs.split_off(skip)
     }
 
+    pub fn game(&self) -> Option<Game> {
+        let start = self.plies.iter().rposition(|p| p.san.is_none())?;
+        let root = &self.plies[start].position;
+        let mut words = Vec::new();
+        let mut before = root;
+        for ply in &self.plies[start + 1..] {
+            let san = ply.san.as_deref()?;
+            let number = before.fullmoves().get();
+            match before.turn() {
+                Color::White => words.push(format!("{number}. {san}")),
+                Color::Black if words.is_empty() => words.push(format!("{number}... {san}")),
+                Color::Black => words.push(san.to_string()),
+            }
+            before = &ply.position;
+        }
+        let last = before;
+        let result = if last.is_checkmate() {
+            match last.turn() {
+                Color::White => "0-1",
+                Color::Black => "1-0",
+            }
+        } else if last.is_stalemate() || last.is_insufficient_material() {
+            "1/2-1/2"
+        } else {
+            "*"
+        };
+        let standard = same(root, &Chess::default()) && root.fullmoves().get() == 1;
+        Some(Game {
+            moves: words.join(" "),
+            start: (!standard).then(|| Fen::from_position(root, EnPassantMode::Legal).to_string()),
+            result,
+        })
+    }
+
     pub fn graph(&self, user: Color) -> Vec<f32> {
         let mut last = 0.5;
         self.plies
@@ -225,6 +261,39 @@ mod tests {
         resumed.restart(&position);
         resumed.moved(&position, &[reply]);
         assert_eq!(resumed.moves(10), vec!["3... a6"]);
+    }
+
+    #[test]
+    fn the_game_as_pgn_moves() {
+        let start = Chess::default();
+        let mut history = History::default();
+        assert_eq!(history.game(), None);
+        history.restart(&start);
+        let mut position = start.clone();
+        let mut moves = Vec::new();
+        for uci in ["e2e4", "e7e5", "d1h5", "b8c6", "f1c4", "g8f6", "h5f7"] {
+            let m = play(&position, uci);
+            position.play_unchecked(m);
+            moves.push(m);
+        }
+        history.moved(&start, &moves);
+        let game = history.game().unwrap();
+        assert_eq!(game.moves, "1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7#");
+        assert_eq!(game.result, "1-0");
+        assert_eq!(game.start, None);
+        let mut middle = History::default();
+        let mut after_e4 = start.clone();
+        after_e4.play_unchecked(play(&start, "e2e4"));
+        middle.restart(&after_e4);
+        middle.moved(&after_e4, &[play(&after_e4, "c7c5")]);
+        let game = middle.game().unwrap();
+        assert_eq!(game.moves, "1... c5");
+        assert_eq!(game.result, "*");
+        assert!(
+            game.start
+                .unwrap()
+                .starts_with("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq")
+        );
     }
 
     #[test]
