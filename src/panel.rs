@@ -345,6 +345,7 @@ pub enum Setting {
     StartFolded(bool),
     Lines(u32),
     Arrows(bool),
+    SaveGames(bool),
     Place {
         position: [i32; 2],
         right: bool,
@@ -356,6 +357,14 @@ pub enum Setting {
 pub enum PanelAction {
     Command(Command),
     Setting(Setting),
+    Do(Action),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    CopyPgn,
+    OpenLichess,
+    OpenGames,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +421,7 @@ pub struct PanelSettings {
     pub start_folded: bool,
     pub lines: u32,
     pub arrows: bool,
+    pub save_games: bool,
     pub position: [i32; 2],
     pub right: bool,
     pub bottom: bool,
@@ -446,6 +456,7 @@ impl PanelSettings {
             start_folded: panel.start_folded,
             lines: config.engine.lines.clamp(1, MAX_LINES),
             arrows: config.overlay.arrows,
+            save_games: panel.save_games,
             position: panel.position,
             right: panel.right,
             bottom: panel.bottom,
@@ -758,6 +769,39 @@ impl Ui<'_> {
                 None,
             );
         }
+    }
+
+    fn chip(&mut self, right: f32, cy: f32, label: &str, target: Target) -> f32 {
+        let style = Style::new(11.5, true, self.c.text);
+        let w = self.width_of(label, style) + 20.0;
+        let area = Area::new(right - w, cy - 11.0, w, 22.0);
+        let fill = if self.hovered(target) {
+            self.c.hover
+        } else {
+            self.c.card
+        };
+        let edge = mix(self.c.card, self.c.text, 0.14);
+        self.fill(area, 11.0, fill);
+        self.frame(area, 11.0, edge, 1.0);
+        self.text(label, area.x + 10.0, cy + 4.0, style);
+        self.targets.push((area, target));
+        area.x
+    }
+
+    fn wide_button(&mut self, area: Area, label: &str, target: Target, ink: [u8; 3]) {
+        let fill = if self.hovered(target) {
+            self.c.hover
+        } else {
+            self.c.card
+        };
+        self.fill(area, 11.0, fill);
+        self.text(
+            label,
+            area.x + area.w / 2.0,
+            area.y + 26.0,
+            Style::new(14.0, true, ink).align(Align::Center),
+        );
+        self.targets.push((area, target));
     }
 
     fn card(&mut self, a: Area, radius: f32) {
@@ -1379,6 +1423,7 @@ impl Panel {
             Setting::StartFolded(v) => s.start_folded = v,
             Setting::Lines(v) => s.lines = v.clamp(1, MAX_LINES),
             Setting::Arrows(v) => s.arrows = v,
+            Setting::SaveGames(v) => s.save_games = v,
             Setting::Place {
                 position,
                 right,
@@ -1930,6 +1975,10 @@ impl Panel {
         let w = WIDTH;
         let c = ui.c;
         ui.caps("MOVES", 18.0, y);
+        let lichess = Target::Act(PanelAction::Do(Action::OpenLichess));
+        let left = ui.chip(w - 16.0, y - 4.0, "Open in lichess", lichess);
+        let copy = Target::Act(PanelAction::Do(Action::CopyPgn));
+        ui.chip(left - 6.0, y - 4.0, "Copy PGN", copy);
         let area = Area::new(16.0, y + 10.0, w - 32.0, MOVES_H);
         ui.card(area, 12.0);
         let style = Style::new(13.0, false, c.text);
@@ -2300,63 +2349,59 @@ impl Panel {
         let x = 20.0;
         let cw = w - 40.0;
         let s = &self.settings;
-        ui.toggle(
-            x,
-            122.0 + dy,
-            cw,
-            "Show the score badge",
-            s.badge,
-            Target::Act(PanelAction::Setting(Setting::Badge(!s.badge))),
-        );
-        ui.toggle(
-            x,
-            164.0 + dy,
-            cw,
-            "Start folded",
-            s.start_folded,
-            Target::Act(PanelAction::Setting(Setting::StartFolded(!s.start_folded))),
-        );
-        let home = Area::new(x, 214.0 + dy, cw, 40.0);
-        let target = Target::Act(PanelAction::Setting(Setting::Place {
-            position: HOME_POSITION,
-            right: true,
-            bottom: false,
-        }));
-        ui.fill(
-            home,
-            11.0,
-            if ui.hovered(target) { c.hover } else { c.card },
-        );
-        ui.text(
+        let toggles = [
+            ("Show the score badge", s.badge, Setting::Badge(!s.badge)),
+            (
+                "Start folded",
+                s.start_folded,
+                Setting::StartFolded(!s.start_folded),
+            ),
+            (
+                "Save every game (PGN)",
+                s.save_games,
+                Setting::SaveGames(!s.save_games),
+            ),
+        ];
+        for (i, (label, on, setting)) in toggles.into_iter().enumerate() {
+            ui.toggle(
+                x,
+                122.0 + dy + i as f32 * 42.0,
+                cw,
+                label,
+                on,
+                Target::Act(PanelAction::Setting(setting)),
+            );
+        }
+        ui.wide_button(
+            Area::new(x, 256.0 + dy, cw, 40.0),
             "Put the panel back in the top right",
-            home.x + home.w / 2.0,
-            home.y + 26.0,
-            Style::new(14.0, true, c.text).align(Align::Center),
+            Target::Act(PanelAction::Setting(Setting::Place {
+                position: HOME_POSITION,
+                right: true,
+                bottom: false,
+            })),
+            c.text,
         );
-        ui.targets.push((home, target));
-        let note = Style::new(12.5, false, c.dim);
-        ui.text("To move the panel, hold an empty spot", x, 284.0 + dy, note);
+        ui.wide_button(
+            Area::new(x, 306.0 + dy, cw, 40.0),
+            "Open the saved games",
+            Target::Act(PanelAction::Do(Action::OpenGames)),
+            c.text,
+        );
         ui.text(
-            "(or the folded button) and drag it anywhere.",
+            "Drag any empty spot of the panel to move it.",
             x,
-            302.0 + dy,
-            note,
+            372.0 + dy,
+            Style::new(12.5, false, c.dim),
         );
-        let quit = Area::new(x, 420.0 + dy, cw, 40.0);
-        let target = Target::Act(PanelAction::Command(Command::Quit));
-        ui.fill(
+        let quit = Area::new(x, 396.0 + dy, cw, 40.0);
+        ui.wide_button(
             quit,
-            11.0,
-            if ui.hovered(target) { c.hover } else { c.card },
+            "Quit chess-helper",
+            Target::Act(PanelAction::Command(Command::Quit)),
+            RED,
         );
         ui.frame(quit, 11.0, RED, 1.5);
-        ui.text(
-            "Quit chess-helper",
-            quit.x + quit.w / 2.0,
-            quit.y + 26.0,
-            Style::new(14.5, true, RED).align(Align::Center),
-        );
-        ui.targets.push((quit, target));
         ui.text(
             &format!(
                 "Rusty-chess {} · {}",
@@ -2364,13 +2409,13 @@ impl Panel {
                 self.status.engine_name
             ),
             w / 2.0,
-            490.0 + dy,
+            480.0 + dy,
             Style::new(12.0, true, c.text).align(Align::Center),
         );
         ui.text(
             "Saved in ~/.config/chess-helper/config.toml",
             w / 2.0,
-            508.0 + dy,
+            498.0 + dy,
             Style::new(11.5, false, c.dim).align(Align::Center),
         );
     }
@@ -2394,6 +2439,7 @@ mod tests {
             start_folded: true,
             lines: 1,
             arrows: false,
+            save_games: true,
             position: HOME_POSITION,
             right: true,
             bottom: false,
@@ -2482,6 +2528,27 @@ mod tests {
             click(&mut panel, back_to_one),
             Some(PanelAction::Setting(Setting::Lines(1)))
         );
+    }
+
+    #[test]
+    fn analysis_and_settings_have_the_game_buttons() {
+        let mut panel = Panel::new(settings(), PanelStatus::starting(Side::White));
+        panel.view = View::Open;
+        panel.page = Page::Analysis;
+        for action in [Action::CopyPgn, Action::OpenLichess] {
+            let target = Target::Act(PanelAction::Do(action));
+            assert_eq!(click(&mut panel, target), Some(PanelAction::Do(action)));
+        }
+        panel.view = View::Settings;
+        panel.tab = Tab::Panel;
+        let open = Target::Act(PanelAction::Do(Action::OpenGames));
+        assert_eq!(
+            click(&mut panel, open),
+            Some(PanelAction::Do(Action::OpenGames))
+        );
+        let save = Target::Act(PanelAction::Setting(Setting::SaveGames(false)));
+        click(&mut panel, save);
+        assert!(!panel.settings.save_games);
     }
 
     #[test]
