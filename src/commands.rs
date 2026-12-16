@@ -10,7 +10,7 @@ use crate::panel::{
     Health, PanelAction, PanelStatus, Setting, TopLine, memory_label, seconds_label,
 };
 use crate::tracking::{TrackEvent, Tracker, equals_board, observation, rotated};
-use crate::{calibration, detection, ipc, openings, overlay};
+use crate::{calibration, detection, ipc, openings, overlay, say, terminal, warning};
 use anyhow::{Context, Result, anyhow, bail};
 use image::RgbImage;
 use shakmaty::fen::Fen;
@@ -501,6 +501,10 @@ const SEARCH_SLOWER_AFTER: Duration = Duration::from_secs(30);
 
 const GRAPH_POINTS: usize = 160;
 
+const LOG_LINES: usize = 40;
+
+const MOVE_PAIRS: usize = 40;
+
 const LINE_PLIES: usize = 5;
 
 struct ShownMarks {
@@ -613,7 +617,7 @@ impl Session {
             Err(e) => {
                 self.capture_errors += 1;
                 if self.capture_errors == 1 || self.capture_errors.is_multiple_of(20) {
-                    eprintln!("warning: capture failed: {e:#}");
+                    warning!("warning: capture failed: {e:#}");
                 }
                 return Ok(());
             }
@@ -634,7 +638,7 @@ impl Session {
         self.last_search = None;
         if self.board_hidden {
             self.board_hidden = false;
-            println!("The board is back in view.");
+            say!("The board is back in view.");
             self.publish();
         }
         let mut det = self.detector.detect(&flat, self.mask.as_deref());
@@ -647,19 +651,19 @@ impl Session {
             self.relearn_allowed = false;
             match self.learn_again(&flat) {
                 Ok(()) => {
-                    println!(
+                    say!(
                         "The pieces look different at this board size; learned them again from the starting position."
                     );
                     det = self.detector.detect(&flat, None);
                 }
-                Err(e) => eprintln!("warning: could not learn the pieces again: {e:#}"),
+                Err(e) => warning!("warning: could not learn the pieces again: {e:#}"),
             }
         }
         let before = self.tracker.position().clone();
         match self.tracker.update(&det, now) {
             Ok(event) => self.handle(event, &before),
             Err(e) => {
-                println!("{e:#}. Fix the board view and resync again.");
+                say!("{e:#}. Fix the board view and resync again.");
                 self.lost = true;
                 self.analysis_id += 1;
                 self.latest = None;
@@ -707,7 +711,7 @@ impl Session {
         let gone = now.duration_since(since);
         if gone >= HIDE_AFTER && !self.board_hidden {
             self.board_hidden = true;
-            println!("The board is out of view; looking for it.");
+            say!("The board is out of view; looking for it.");
             self.publish();
         }
         if gone < BOARD_GONE {
@@ -733,7 +737,7 @@ impl Session {
             }
             Err(e) => {
                 if !std::mem::replace(&mut self.search_error_shown, true) {
-                    eprintln!("warning: cannot look for the board: {e:#}");
+                    warning!("warning: cannot look for the board: {e:#}");
                 }
             }
         }
@@ -753,7 +757,7 @@ impl Session {
         }
         if self.move_board(corners).is_ok() {
             let rounded = corners.map(|c| [c[0].round(), c[1].round()]);
-            println!("The board moved; following it to {rounded:?}.");
+            say!("The board moved; following it to {rounded:?}.");
         }
     }
 
@@ -769,10 +773,10 @@ impl Session {
             Ok(mut stored) => {
                 stored.corners = corners;
                 if let Err(e) = stored.save() {
-                    eprintln!("warning: could not save the new board position: {e:#}");
+                    warning!("warning: could not save the new board position: {e:#}");
                 }
             }
-            Err(e) => eprintln!("warning: could not save the new board position: {e:#}"),
+            Err(e) => warning!("warning: could not save the new board position: {e:#}"),
         }
         if let Some(overlay) = &self.overlay {
             overlay.send(OverlayMsg::Board(corners)).ok();
@@ -785,7 +789,7 @@ impl Session {
         let corners = match self.capturer.capture_screen() {
             Ok(screen) => calibration::find_board(&screen),
             Err(e) => {
-                println!("Calibrating failed: {e:#}");
+                say!("Calibrating failed: {e:#}");
                 self.set_notice("Calibrating failed: no screenshot");
                 self.publish();
                 return;
@@ -797,7 +801,7 @@ impl Session {
             return;
         };
         if let Err(e) = self.move_board(corners) {
-            println!("Calibrating failed: {e:#}");
+            say!("Calibrating failed: {e:#}");
             self.set_notice("Could not use the board that was found");
             self.publish();
             return;
@@ -810,7 +814,7 @@ impl Session {
         match learned {
             Ok(()) => self.set_notice("Calibrated: board found, pieces learned"),
             Err(e) => {
-                println!("Found the board, but could not learn the pieces: {e:#}");
+                say!("Found the board, but could not learn the pieces: {e:#}");
                 self.set_notice("Board found; show the start position to learn pieces");
             }
         }
@@ -819,7 +823,7 @@ impl Session {
     }
 
     fn set_notice(&mut self, text: &str) {
-        println!("{text}");
+        say!("{text}");
         self.notice = Some((text.to_string(), Instant::now()));
     }
 
@@ -872,10 +876,10 @@ impl Session {
                 stored.overlay = self.config.overlay.clone();
                 stored.panel = self.config.panel.clone();
                 if let Err(e) = stored.save() {
-                    eprintln!("warning: could not save the settings: {e:#}");
+                    warning!("warning: could not save the settings: {e:#}");
                 }
             }
-            Err(e) => eprintln!("warning: could not save the settings: {e:#}"),
+            Err(e) => warning!("warning: could not save the settings: {e:#}"),
         }
         if restart {
             let tx = self.events.clone();
@@ -886,7 +890,7 @@ impl Session {
                     self.engine = engine;
                     self.position_changed();
                 }
-                Err(e) => eprintln!("warning: could not restart Stockfish: {e:#}"),
+                Err(e) => warning!("warning: could not restart Stockfish: {e:#}"),
             }
         } else if replan {
             self.position_changed();
@@ -955,6 +959,15 @@ impl Session {
             wdl,
             graph,
             stats: latest.map(|a| a.stats),
+            log: terminal::program_lines(LOG_LINES),
+            engine_log: terminal::engine_lines(LOG_LINES),
+            engine_name: self.engine.name().to_string(),
+            moves: self.history.moves(MOVE_PAIRS),
+            thinking: my_turn
+                && self.watching
+                && !self.lost
+                && self.latest.is_none()
+                && !position.legal_moves().is_empty(),
             board: Some((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1]).round() as u32),
             fps: self.fps(),
             engine: format!(
@@ -992,23 +1005,23 @@ impl Session {
                         san
                     })
                     .collect();
-                println!("Move: {}", names.join(" "));
+                say!("Move: {}", names.join(" "));
             }
             TrackEvent::NewGame => {
                 self.last_score = None;
                 self.history.restart(self.tracker.position());
-                println!("New game, you play {}", self.tracker.side().name());
+                say!("New game, you play {}", self.tracker.side().name());
                 self.engine.new_game();
             }
             TrackEvent::SideChanged(side) => {
                 self.last_score = None;
                 self.history.restart(self.tracker.position());
-                println!("New game, you play {}", side.name());
+                say!("New game, you play {}", side.name());
                 self.engine.new_game();
                 self.save_side(side);
             }
             TrackEvent::LostSync => {
-                println!(
+                say!(
                     "Lost sync: the board cannot be read as a chess position. Clear the board view, or resync."
                 );
                 self.lost = true;
@@ -1020,11 +1033,11 @@ impl Session {
             }
             TrackEvent::Recovered => {
                 self.history.jumped(self.tracker.position());
-                println!("Synced: {}", self.tracker.fen());
+                say!("Synced: {}", self.tracker.fen());
             }
             TrackEvent::Resynced => {
                 self.history.jumped(self.tracker.position());
-                println!(
+                say!(
                     "Missed a move; read the position from the board: {}",
                     self.tracker.fen()
                 );
@@ -1040,10 +1053,10 @@ impl Session {
             Ok(mut stored) => {
                 stored.side = side;
                 if let Err(e) = stored.save() {
-                    eprintln!("warning: could not save the side: {e:#}");
+                    warning!("warning: could not save the side: {e:#}");
                 }
             }
-            Err(e) => eprintln!("warning: could not save the side: {e:#}"),
+            Err(e) => warning!("warning: could not save the side: {e:#}"),
         }
     }
 
@@ -1187,7 +1200,7 @@ impl Session {
         if analysis.purpose == Purpose::Hint
             && let Some(line) = &analysis.line
         {
-            println!(
+            say!(
                 "Best: {} ({}, depth {})",
                 san_line(&position, &line.moves, 3),
                 line.score.label(),
@@ -1287,12 +1300,12 @@ impl Session {
 }
 
 fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
-    println!(
+    say!(
         "Watching the board as {}. Commands: t = toggle, r = resync, f = flip, s = status, q = quit.",
         session.tracker.side().name()
     );
     let engine = &session.config.engine;
-    println!(
+    say!(
         "Stockfish: {} threads, {} MB, {:.1} s per move",
         engine.effective_threads(),
         engine.effective_hash_mb(),
@@ -1312,7 +1325,7 @@ fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
                     Some(reply) => {
                         reply.send(text).ok();
                     }
-                    None => println!("{text}"),
+                    None => say!("{text}"),
                 }
                 if !keep_going {
                     return Ok(());
@@ -1320,6 +1333,7 @@ fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
             }
             Err(RecvTimeoutError::Timeout) => {
                 session.tick()?;
+                session.publish_status();
                 next_tick += period;
                 let now = Instant::now();
                 if next_tick < now {
