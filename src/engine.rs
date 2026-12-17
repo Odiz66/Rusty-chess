@@ -45,6 +45,10 @@ pub struct Analysis {
 
 const PARTIAL_EVERY: Duration = Duration::from_millis(400);
 
+const LIVE_FROM_MS: u64 = 1000;
+
+const READY_WAIT: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Analysis(Analysis),
@@ -64,6 +68,7 @@ pub struct Engine {
     tx: Sender<Message>,
     worker: Option<thread::JoinHandle<()>>,
     name: String,
+    pid: u32,
 }
 
 pub fn engine_name(lines: &[String]) -> String {
@@ -133,6 +138,7 @@ impl Engine {
         on_event: impl Fn(EngineEvent) + Send + 'static,
     ) -> Result<Engine> {
         let (mut process, stdout) = spawn_process(&config.path)?;
+        let pid = process.child.id();
         let (tx, rx) = mpsc::channel();
         let reader_tx = tx.clone();
         thread::Builder::new()
@@ -172,8 +178,7 @@ impl Engine {
         }
         process.send("ucinewgame")?;
         process.send("isready")?;
-        wait_for(&rx, "readyok", Duration::from_secs(10))
-            .context("Stockfish did not become ready")?;
+        wait_for(&rx, "readyok", READY_WAIT).context("Stockfish did not become ready")?;
         let worker = thread::Builder::new()
             .name("stockfish".into())
             .spawn(move || worker(process, rx, on_event, level))?;
@@ -181,11 +186,16 @@ impl Engine {
             tx,
             worker: Some(worker),
             name,
+            pid,
         })
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     pub fn plan(&self, requests: Vec<Request>) {
@@ -201,12 +211,18 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
+impl Engine {
+    pub fn shutdown(&mut self) {
         self.tx.send(Message::Quit).ok();
         if let Some(worker) = self.worker.take() {
             worker.join().ok();
         }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -216,7 +232,7 @@ struct Search {
     lines: Vec<Option<PvLine>>,
     stats: Stats,
     stopping: bool,
-    endless: bool,
+    live: bool,
     sent: Instant,
 }
 
@@ -416,7 +432,7 @@ fn worker(
                             s.lines.resize(index + 1, None);
                         }
                         s.lines[index] = Some(info);
-                        if s.endless && s.sent.elapsed() >= PARTIAL_EVERY {
+                        if s.live && s.sent.elapsed() >= PARTIAL_EVERY {
                             s.sent = Instant::now();
                             let lines: Vec<PvLine> = s.lines.iter().flatten().cloned().collect();
                             on_event(EngineEvent::Analysis(Analysis {
@@ -464,6 +480,10 @@ fn worker(
             }
             commands.push(request.position);
             let endless = request.think_ms == 0;
+            let unlimited = level.uci_elo.is_none() && level.temperature.is_none();
+            let live = endless
+                || (request.think_ms >= LIVE_FROM_MS
+                    && (request.purpose == Purpose::Eval || unlimited));
             commands.push(if endless {
                 "go infinite".to_string()
             } else {
@@ -479,7 +499,7 @@ fn worker(
                 lines: Vec::new(),
                 stats: Stats::default(),
                 stopping: false,
-                endless,
+                live,
                 sent: Instant::now(),
             });
         }
