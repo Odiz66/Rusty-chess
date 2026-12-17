@@ -40,7 +40,10 @@ pub struct Analysis {
     pub line: Option<PvLine>,
     pub lines: Vec<PvLine>,
     pub stats: Stats,
+    pub done: bool,
 }
+
+const PARTIAL_EVERY: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
@@ -213,6 +216,8 @@ struct Search {
     lines: Vec<Option<PvLine>>,
     stats: Stats,
     stopping: bool,
+    endless: bool,
+    sent: Instant,
 }
 
 impl Stats {
@@ -396,6 +401,7 @@ fn worker(
                             line,
                             lines,
                             stats: s.stats,
+                            done: true,
                         }));
                     }
                 } else if let Some(s) = &mut search
@@ -410,6 +416,18 @@ fn worker(
                             s.lines.resize(index + 1, None);
                         }
                         s.lines[index] = Some(info);
+                        if s.endless && s.sent.elapsed() >= PARTIAL_EVERY {
+                            s.sent = Instant::now();
+                            let lines: Vec<PvLine> = s.lines.iter().flatten().cloned().collect();
+                            on_event(EngineEvent::Analysis(Analysis {
+                                id: s.id,
+                                purpose: s.purpose,
+                                line: lines.first().cloned(),
+                                lines,
+                                stats: s.stats,
+                                done: false,
+                            }));
+                        }
                     }
                 }
                 if search.is_some() {
@@ -445,7 +463,12 @@ fn worker(
                 commands.push(format!("setoption name UCI_LimitStrength value {limited}"));
             }
             commands.push(request.position);
-            commands.push(format!("go movetime {}", request.think_ms.max(10)));
+            let endless = request.think_ms == 0;
+            commands.push(if endless {
+                "go infinite".to_string()
+            } else {
+                format!("go movetime {}", request.think_ms.max(10))
+            });
             if let Err(e) = commands.iter().try_for_each(|c| process.send(c)) {
                 fail(&e);
                 break;
@@ -456,6 +479,8 @@ fn worker(
                 lines: Vec::new(),
                 stats: Stats::default(),
                 stopping: false,
+                endless,
+                sent: Instant::now(),
             });
         }
     }
