@@ -66,7 +66,7 @@ impl Capturer {
                     captured_bytes: 0,
                 }),
                 Err(e) => {
-                    eprintln!(
+                    crate::warning!(
                         "warning: Wayland screencopy is not available ({e}); using grim instead"
                     );
                     check_grim()?;
@@ -120,7 +120,7 @@ impl Capturer {
                     Ok(frame)
                 }
                 Err(e) if self.allow_fallback => {
-                    eprintln!("warning: {e:#}; switching to grim");
+                    crate::warning!("warning: {e:#}; switching to grim");
                     check_grim()?;
                     self.backend = Backend::Grim;
                     self.allow_fallback = false;
@@ -143,7 +143,7 @@ impl Capturer {
         self.captured_bytes = 0;
         match WayshotConnection::new() {
             Ok(conn) => self.backend = Backend::Wayshot(Box::new(conn)),
-            Err(e) => eprintln!("warning: could not reconnect for screenshots: {e}"),
+            Err(e) => crate::warning!("warning: could not reconnect for screenshots: {e}"),
         }
     }
 
