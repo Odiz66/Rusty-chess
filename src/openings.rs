@@ -12,12 +12,6 @@ pub struct Opening {
     pub name: &'static str,
 }
 
-impl Opening {
-    pub fn label(&self) -> String {
-        format!("{}, {}", self.name, self.eco)
-    }
-}
-
 fn key(position: &Chess) -> u64 {
     position.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0
 }
@@ -81,7 +75,6 @@ mod tests {
         let opening = name_of(italian.iter()).unwrap();
         assert_eq!(opening.eco, "C50");
         assert!(opening.name.starts_with("Italian Game"));
-        assert_eq!(opening.label(), format!("{}, C50", opening.name));
         let berlin = after(&["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6"]);
         assert!(name_of(berlin.iter()).unwrap().name.contains("Berlin"));
     }
