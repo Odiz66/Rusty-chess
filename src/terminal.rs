@@ -62,11 +62,21 @@ pub fn engine_lines(count: usize) -> Vec<LogLine> {
     last(&ENGINE, count)
 }
 
+pub fn print(text: &str, warning: bool) {
+    use std::io::Write;
+    let written = if warning {
+        writeln!(std::io::stderr(), "{text}")
+    } else {
+        writeln!(std::io::stdout(), "{text}")
+    };
+    written.ok();
+}
+
 #[macro_export]
 macro_rules! say {
     ($($arg:tt)*) => {{
         let text = format!($($arg)*);
-        println!("{text}");
+        $crate::terminal::print(&text, false);
         $crate::terminal::push($crate::terminal::Source::Program, &text);
     }};
 }
@@ -75,7 +85,7 @@ macro_rules! say {
 macro_rules! warning {
     ($($arg:tt)*) => {{
         let text = format!($($arg)*);
-        eprintln!("{text}");
+        $crate::terminal::print(&text, true);
         $crate::terminal::push($crate::terminal::Source::Warning, &text);
     }};
 }
