@@ -416,6 +416,32 @@ pub fn countdown(seconds: u64, what: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn box_corners(text: &str) -> Option<[[f64; 2]; 4]> {
+    let mut numbers = text.split_whitespace().map(|v| v.parse::<f64>().ok());
+    let (x, y, w, h) = (
+        numbers.next()??,
+        numbers.next()??,
+        numbers.next()??,
+        numbers.next()??,
+    );
+    (w >= 64.0 && h >= 64.0).then_some([[x, y], [x + w, y], [x + w, y + h], [x, y + h]])
+}
+
+pub fn pick_box() -> Result<[[f64; 2]; 4]> {
+    let output = match Command::new("slurp").args(["-f", "%x %y %w %h"]).output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            bail!("slurp is not installed; run `sudo pacman -S slurp`")
+        }
+        Err(e) => return Err(e).context("failed to run slurp"),
+    };
+    if !output.status.success() {
+        bail!("cancelled");
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    box_corners(&text).ok_or_else(|| anyhow::anyhow!("the box was too small for a board"))
+}
+
 pub fn pick_corners() -> Result<[[f64; 2]; 4]> {
     Ok([
         pick_point("1/4: click the top-left corner of the board")?,
@@ -459,6 +485,16 @@ mod tests {
     use crate::config::Side;
     use image::RgbaImage;
     use shakmaty::Square;
+
+    #[test]
+    fn a_dragged_box_becomes_the_board_corners() {
+        assert_eq!(
+            box_corners("100 50 800 800\n"),
+            Some([[100.0, 50.0], [900.0, 50.0], [900.0, 850.0], [100.0, 850.0]])
+        );
+        assert_eq!(box_corners("100 50 20 20"), None);
+        assert_eq!(box_corners("nothing"), None);
+    }
 
     #[test]
     fn homography_maps_corners() {
