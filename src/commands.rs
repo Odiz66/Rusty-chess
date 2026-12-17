@@ -3,12 +3,15 @@ use crate::capture::Capturer;
 use crate::config::{Config, Side, config_dir, templates_dir};
 use crate::detection::{Cell, Detection, Detector, FEATURE_BOARD, Flattener};
 use crate::engine::{Analysis, Engine, EngineEvent, Purpose, Request, Score};
-use crate::history::{History, for_color, san_line};
+use crate::history::{History, for_color, material, san_line, san_line_numbered};
 use crate::ipc::Command;
+use crate::media::{self, Media, MediaControl, MediaState};
 use crate::overlay::{Mark, OverlayMsg, Scene};
 use crate::panel::{
-    Action, Health, PanelAction, PanelStatus, Setting, TopLine, memory_label, seconds_label,
+    Action, ENDLESS_FALLBACK_MS, Health, PanelAction, PanelStatus, Setting, TopLine, Widget,
+    seconds_label,
 };
+use crate::perf::Perf;
 use crate::tracking::{TrackEvent, Tracker, equals_board, observation, rotated};
 use crate::{calibration, detection, games, ipc, openings, overlay, say, terminal, warning};
 use anyhow::{Context, Result, anyhow, bail};
@@ -16,9 +19,8 @@ use image::RgbImage;
 use shakmaty::fen::Fen;
 use shakmaty::san::San;
 use shakmaty::uci::UciMove;
-use shakmaty::{Board, Chess, Color, Position};
+use shakmaty::{Board, Chess, Position};
 use smithay_client_toolkit::reexports::calloop::channel as overlay_channel;
-use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -372,6 +374,14 @@ pub fn announce(message: &str) {
     }
 }
 
+fn music_shown(config: &Config) -> bool {
+    config
+        .panel
+        .widgets
+        .get(Widget::Music.key())
+        .is_none_or(|w| w.show)
+}
+
 fn read_terminal_commands(tx: mpsc::Sender<Event>) {
     thread::spawn(move || {
         let stdin = std::io::stdin();
@@ -391,9 +401,12 @@ fn read_terminal_commands(tx: mpsc::Sender<Event>) {
                         return;
                     }
                 }
-                None => println!(
-                    "Unknown command {:?}. Use t (toggle), r (resync), f (flip), s (status) or q (quit).",
-                    line.trim()
+                None => terminal::print(
+                    &format!(
+                        "Unknown command {:?}. Use t (toggle), r (resync), f (flip), s (status) or q (quit).",
+                        line.trim()
+                    ),
+                    false,
                 ),
             }
         }
@@ -424,14 +437,15 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool, no_panel: bool) -> Resu
     })?;
     read_terminal_commands(tx.clone());
     if no_overlay {
-        let session = Session::start(config, templates, image, tx, None)?;
+        let session = Session::start(config, templates, image, tx, None, false)?;
         announce(&started);
         return run_session(session, rx);
     }
     let (overlay_tx, overlay_rx) = overlay_channel::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let panel_tx = tx.clone();
-    let on_panel: Option<Box<dyn Fn(PanelAction)>> = (config.panel.show && !no_panel).then(|| {
+    let with_panel = config.panel.show && !no_panel;
+    let on_panel: Option<Box<dyn Fn(PanelAction)>> = with_panel.then(|| {
         Box::new(move |action: PanelAction| {
             let event = match action {
                 PanelAction::Command(command) => Event::Command(command, None),
@@ -446,12 +460,14 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool, no_panel: bool) -> Resu
     let worker = thread::Builder::new()
         .name("session".into())
         .spawn(move || -> Result<()> {
+            let _closer = CloseOverlay(overlay_tx.clone());
             let session = match Session::start(
                 session_config,
                 templates,
                 image,
                 tx,
                 Some(overlay_tx.clone()),
+                with_panel,
             ) {
                 Ok(session) => {
                     ready_tx.send(Ok(())).ok();
@@ -462,9 +478,7 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool, no_panel: bool) -> Resu
                     return Ok(());
                 }
             };
-            let result = run_session(session, rx);
-            overlay_tx.send(OverlayMsg::Quit).ok();
-            result
+            run_session(session, rx)
         })?;
     ready_rx
         .recv()
@@ -478,12 +492,21 @@ pub fn cmd_run(image: Option<PathBuf>, no_overlay: bool, no_panel: bool) -> Resu
     overlay_result.and(session_result)
 }
 
+struct CloseOverlay(overlay_channel::Sender<OverlayMsg>);
+
+impl Drop for CloseOverlay {
+    fn drop(&mut self) {
+        self.0.send(OverlayMsg::Quit).ok();
+    }
+}
+
 enum Event {
     Engine(EngineEvent),
     Command(Command, Option<mpsc::Sender<String>>),
     Setting(Setting),
     Action(Action),
     Picked(Result<[[f64; 2]; 4], String>),
+    Media(Media),
 }
 
 const CALIBRATE_DELAY: Duration = Duration::from_millis(400);
@@ -506,11 +529,9 @@ const GRAPH_POINTS: usize = 160;
 
 const LOG_LINES: usize = 40;
 
-const ENDLESS_FALLBACK_MS: u64 = 2000;
-
 const MOVE_PAIRS: usize = 40;
 
-const LINE_PLIES: usize = 5;
+const LINE_PLIES: usize = 8;
 
 struct ShownMarks {
     marks: Vec<Mark>,
@@ -539,7 +560,12 @@ struct Session {
     last_score: Option<Score>,
     history: History,
     game_file: Option<PathBuf>,
-    frames: VecDeque<Instant>,
+    game_saved: u32,
+    perf: Perf,
+    media: Media,
+    music: Option<MediaControl>,
+    picking: bool,
+    searching: bool,
     watching: bool,
     events: mpsc::Sender<Event>,
     calibrate_at: Option<Instant>,
@@ -558,9 +584,16 @@ impl Session {
         image: Option<PathBuf>,
         tx: mpsc::Sender<Event>,
         overlay: Option<overlay_channel::Sender<OverlayMsg>>,
+        panel: bool,
     ) -> Result<Session> {
         let capturer = make_capturer(&config, image.as_deref())?;
         let events = tx.clone();
+        let music = panel.then(|| {
+            let media_tx = tx.clone();
+            media::watch(music_shown(&config), move |media| {
+                media_tx.send(Event::Media(media)).ok();
+            })
+        });
         let engine = Engine::start(&config.engine, move |e| {
             tx.send(Event::Engine(e)).ok();
         })?;
@@ -589,7 +622,12 @@ impl Session {
             last_score: None,
             history: History::default(),
             game_file: None,
-            frames: VecDeque::new(),
+            game_saved: 0,
+            perf: Perf::new(),
+            media: Media::default(),
+            music,
+            picking: false,
+            searching: false,
             watching: true,
             events,
             calibrate_at: None,
@@ -615,10 +653,11 @@ impl Session {
             self.calibrate_now();
             return Ok(());
         }
+        let started = Instant::now();
         let frame = match self.capturer.capture(self.config.board_rect()) {
             Ok(frame) => {
                 self.capture_errors = 0;
-                self.count_frame();
+                self.perf.frame(started);
                 frame
             }
             Err(e) => {
@@ -649,6 +688,7 @@ impl Session {
             self.publish();
         }
         let mut det = self.detector.detect(&flat, self.mask.as_deref());
+        self.perf.read(started.elapsed());
         if self.relearn_allowed
             && self.mask.is_none()
             && could_be_start(&det)
@@ -674,33 +714,11 @@ impl Session {
                 self.lost = true;
                 self.analysis_id += 1;
                 self.latest = None;
-                self.engine.stop();
+                self.stop_engine();
                 self.publish();
             }
         }
         Ok(())
-    }
-
-    fn count_frame(&mut self) {
-        let now = Instant::now();
-        self.frames.push_back(now);
-        while self
-            .frames
-            .front()
-            .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2))
-        {
-            self.frames.pop_front();
-        }
-    }
-
-    fn fps(&self) -> Option<u32> {
-        let first = self.frames.front()?;
-        let last = self.frames.back()?;
-        let span = last.duration_since(*first).as_secs_f64();
-        if !self.watching || self.frames.len() < 2 || span <= 0.0 {
-            return None;
-        }
-        Some(((self.frames.len() - 1) as f64 / span).round() as u32)
     }
 
     fn learn_again(&mut self, flat: &RgbImage) -> Result<()> {
@@ -804,18 +822,29 @@ impl Session {
         };
         let Some(corners) = corners else {
             self.set_notice("Could not find the board: drag a box around it");
-            self.publish();
-            let events = self.events.clone();
-            thread::spawn(move || {
-                let picked = calibration::pick_box().map_err(|e| e.to_string());
-                events.send(Event::Picked(picked)).ok();
-            });
+            self.pick_board();
             return;
         };
         self.calibrate_with(corners);
     }
 
+    fn pick_board(&mut self) {
+        if self.picking {
+            self.set_notice("Drag a box around the board first (Escape cancels)");
+            self.publish();
+            return;
+        }
+        self.picking = true;
+        self.publish();
+        let events = self.events.clone();
+        thread::spawn(move || {
+            let picked = calibration::pick_box().map_err(|e| e.to_string());
+            events.send(Event::Picked(picked)).ok();
+        });
+    }
+
     fn picked(&mut self, picked: Result<[[f64; 2]; 4], String>) {
+        self.picking = false;
         match picked {
             Ok(corners) => self.calibrate_with(corners),
             Err(e) => {
@@ -870,6 +899,13 @@ impl Session {
         );
         let replan = matches!(setting, Setting::Lines(_) | Setting::ThinkMs(_));
         let panel = &mut self.config.panel;
+        let widget = |panel: &mut crate::config::PanelConfig, widget: Widget| {
+            panel
+                .widgets
+                .entry(widget.key().to_string())
+                .or_default()
+                .clone()
+        };
         match setting {
             Setting::ThinkMs(ms) => self.config.engine.think_ms = ms,
             Setting::Threads(n) => self.config.engine.threads = n,
@@ -887,22 +923,47 @@ impl Session {
             Setting::Lines(lines) => self.config.engine.lines = lines,
             Setting::Arrows(arrows) => self.config.overlay.arrows = arrows,
             Setting::SaveGames(save) => panel.save_games = save,
-            Setting::Opacity(opacity) => panel.opacity = opacity,
-            Setting::Place {
-                position,
-                right,
-                bottom,
-            } => {
-                panel.position = position;
-                panel.right = right;
-                panel.bottom = bottom;
+            Setting::Show(shown, show) => {
+                let mut entry = widget(panel, shown);
+                entry.show = show;
+                panel.widgets.insert(shown.key().to_string(), entry);
+                if shown == Widget::Music
+                    && let Some(music) = &self.music
+                {
+                    music.set_active(show);
+                }
             }
+            Setting::Place(placed, at) => {
+                let mut entry = widget(panel, placed);
+                entry.at = at;
+                panel.widgets.insert(placed.key().to_string(), entry);
+            }
+            Setting::ResetLayout => {
+                for entry in panel.widgets.values_mut() {
+                    entry.at = None;
+                }
+            }
+            Setting::Locked(locked) => panel.locked = locked,
+            Setting::CardOpacity(opacity) => panel.card_opacity = opacity,
+            Setting::Scale(scale) => panel.scale = scale,
+            Setting::ReadFps(fps) => self.config.detection.fps = fps.clamp(1, 30) as f64,
+            Setting::Confirm(frames) => {
+                self.config.detection.stable_frames = frames.clamp(1, 3);
+                self.tracker.set_stable_frames(frames.clamp(1, 3));
+            }
+            Setting::OnePanel(one) => panel.one_panel = one,
+        }
+        if restart {
+            self.set_notice("Restarting Stockfish with the new settings");
+            self.publish();
         }
         match Config::load() {
             Ok(mut stored) => {
                 stored.engine = self.config.engine.clone();
                 stored.overlay = self.config.overlay.clone();
                 stored.panel = self.config.panel.clone();
+                stored.detection.fps = self.config.detection.fps;
+                stored.detection.stable_frames = self.config.detection.stable_frames;
                 if let Err(e) = stored.save() {
                     warning!("warning: could not save the settings: {e:#}");
                 }
@@ -911,14 +972,20 @@ impl Session {
         }
         if restart {
             let tx = self.events.clone();
+            self.engine.shutdown();
+            self.searching = false;
             match Engine::start(&self.config.engine, move |e| {
                 tx.send(Event::Engine(e)).ok();
             }) {
                 Ok(engine) => {
                     self.engine = engine;
+                    self.notice = None;
                     self.position_changed();
                 }
-                Err(e) => warning!("warning: could not restart Stockfish: {e:#}"),
+                Err(e) => {
+                    warning!("warning: could not restart Stockfish: {e:#}");
+                    self.set_notice("Could not restart Stockfish; see the terminal");
+                }
             }
         } else if replan {
             self.position_changed();
@@ -929,6 +996,8 @@ impl Session {
     fn status(&self) -> PanelStatus {
         let (health, state) = if !self.watching {
             (Health::Off, "Stopped")
+        } else if self.picking {
+            (Health::Busy, "Selecting the board")
         } else if self.calibrate_at.is_some() {
             (Health::Busy, "Calibrating")
         } else if self.lost {
@@ -946,7 +1015,6 @@ impl Session {
         let my_turn = self.tracker.is_my_turn();
         let latest = self.latest.as_ref();
         let chosen = latest.and_then(|a| a.line.as_ref()).filter(|_| my_turn);
-        let c = &self.config.corners;
         let engine = &self.config.engine;
         let lines = latest.map_or(Vec::new(), |a| {
             a.lines
@@ -954,7 +1022,7 @@ impl Session {
                 .take(engine.lines.clamp(1, 3) as usize)
                 .map(|l| TopLine {
                     score: for_color(l.score, turn, user).label(),
-                    moves: san_line(position, &l.moves, LINE_PLIES),
+                    moves: san_line_numbered(position, &l.moves, LINE_PLIES),
                 })
                 .collect()
         });
@@ -965,23 +1033,19 @@ impl Session {
         if graph.len() > GRAPH_POINTS {
             graph.drain(..graph.len() - GRAPH_POINTS);
         }
+        let opening = openings::name_of(self.history.positions());
         PanelStatus {
             health,
             state: state.to_string(),
             side: self.tracker.side(),
-            to_move: if turn == Color::White {
-                Side::White
-            } else {
-                Side::Black
-            },
             my_turn,
             watching: self.watching,
             hints: self.visible,
             label: self.last_score.map(Score::label),
             eval: self.last_score.map(Score::win_fraction),
             best: chosen.map(|l| san_line(position, &l.moves, 1)),
-            depth: chosen.map(|l| l.depth),
-            opening: openings::name_of(self.history.positions()).map(|o| o.label()),
+            opening: opening.map(|o| o.name.to_string()),
+            eco: opening.map(|o| o.eco.to_string()),
             move_number: position.fullmoves().get(),
             lines,
             wdl,
@@ -990,25 +1054,22 @@ impl Session {
             log: terminal::program_lines(LOG_LINES),
             engine_log: terminal::engine_lines(LOG_LINES),
             engine_name: self.engine.name().to_string(),
+            thinking: self.searching && self.watching && !self.lost,
             moves: self.history.moves(MOVE_PAIRS),
-            thinking: my_turn
-                && self.watching
-                && !self.lost
-                && self.latest.is_none()
-                && !position.legal_moves().is_empty(),
-            board: Some((c[1][0] - c[0][0]).hypot(c[1][1] - c[0][1]).round() as u32),
-            fps: self.fps(),
-            engine: format!(
-                "{} threads · {} · {}",
-                engine.effective_threads(),
-                memory_label(engine.effective_hash_mb()),
-                seconds_label(engine.think_ms)
-            ),
+            material: material(position, user),
+            perf: self
+                .perf
+                .stats(self.config.detection.fps.round() as u32, self.watching),
+            media: self.media.clone(),
             notice: self.notice.as_ref().map(|(text, _)| text.clone()),
         }
     }
 
     fn publish_status(&mut self) {
+        if self.overlay.is_none() {
+            return;
+        }
+        self.perf.sample(Some(self.engine.pid()), Instant::now());
         let Some(overlay) = &self.overlay else { return };
         let status = self.status();
         if self.status_sent.as_ref() != Some(&status) {
@@ -1058,7 +1119,7 @@ impl Session {
                 self.lost = true;
                 self.analysis_id += 1;
                 self.latest = None;
-                self.engine.stop();
+                self.stop_engine();
                 self.publish();
                 return;
             }
@@ -1115,7 +1176,7 @@ impl Session {
                 self.save_side(side);
                 self.analysis_id += 1;
                 self.latest = None;
-                self.engine.stop();
+                self.stop_engine();
                 self.publish();
                 format!("you now play {}; resyncing", side.name())
             }
@@ -1152,7 +1213,8 @@ impl Session {
                 self.calibrate_at = None;
                 self.analysis_id += 1;
                 self.latest = None;
-                self.engine.stop();
+                self.searching = false;
+                self.stop_engine();
                 self.publish();
                 "stopped watching; press Start to watch again".to_string()
             }
@@ -1184,6 +1246,10 @@ impl Session {
             return;
         }
         let Some(text) = self.pgn() else { return };
+        if self.game_saved != self.history.games {
+            self.game_saved = self.history.games;
+            self.game_file = None;
+        }
         let dir = games::games_dir();
         let path = self
             .game_file
@@ -1227,14 +1293,35 @@ impl Session {
                     self.set_notice("Could not open the folder (xdg-open)");
                 }
             }
+            Action::SelectBoard => {
+                self.watching = true;
+                self.set_notice("Drag a box around the board");
+                self.pick_board();
+            }
+            Action::Media(key) => match &self.music {
+                _ if self.media.state == MediaState::Missing => {
+                    self.set_notice("Install playerctl to control music")
+                }
+                Some(music) => music.press(key),
+                None => {}
+            },
         }
         self.publish();
+    }
+
+    fn media_changed(&mut self, media: Media) {
+        if self.media != media {
+            self.media = media;
+            self.publish_status();
+        }
     }
 
     fn copy_fen(&mut self) -> String {
         let fen = self.tracker.fen();
         let copied = games::copy(&fen);
-        if copied {
+        if copied && !self.tracker.is_synced() {
+            self.set_notice("Copied the last known position; it is not in sync");
+        } else if copied {
             self.set_notice("Copied the position (FEN)");
         } else {
             self.set_notice("Could not copy: install wl-clipboard");
@@ -1247,12 +1334,21 @@ impl Session {
         }
     }
 
+    fn stop_engine(&mut self) {
+        self.engine.stop();
+        self.searching = false;
+    }
+
+    fn period(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / self.config.detection.fps.clamp(0.5, 30.0))
+    }
+
     fn position_changed(&mut self) {
         self.analysis_id += 1;
         self.latest = None;
         let pos = self.tracker.position();
         if !self.tracker.is_synced() || pos.legal_moves().is_empty() {
-            self.engine.stop();
+            self.stop_engine();
             self.publish();
             return;
         }
@@ -1275,12 +1371,16 @@ impl Session {
             lines: engine.lines.clamp(1, 3),
         }];
         self.engine.plan(requests);
+        self.searching = true;
         self.publish();
     }
 
     fn analysis(&mut self, analysis: Analysis) {
         if analysis.id != self.analysis_id {
             return;
+        }
+        if analysis.done {
+            self.searching = false;
         }
         let position = self.tracker.position().clone();
         let user = self.tracker.side().color();
@@ -1404,21 +1504,25 @@ fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
     );
     let engine = &session.config.engine;
     say!(
-        "Stockfish: {} threads, {} MB, {:.1} s per move",
+        "Stockfish: {} threads, {} MB, {} per move",
         engine.effective_threads(),
         engine.effective_hash_mb(),
-        engine.think_ms as f64 / 1000.0
+        seconds_label(engine.think_ms)
     );
-    let period = Duration::from_secs_f64(1.0 / session.config.detection.fps.clamp(0.5, 30.0));
+    let mut period = session.period();
     let mut next_tick = Instant::now();
     loop {
         let wait = next_tick.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
             Ok(Event::Engine(EngineEvent::Analysis(a))) => session.analysis(a),
             Ok(Event::Engine(EngineEvent::Failed(message))) => return Err(anyhow!(message)),
-            Ok(Event::Setting(setting)) => session.setting(setting),
+            Ok(Event::Setting(setting)) => {
+                session.setting(setting);
+                period = session.period();
+            }
             Ok(Event::Action(action)) => session.action(action),
             Ok(Event::Picked(picked)) => session.picked(picked),
+            Ok(Event::Media(media)) => session.media_changed(media),
             Ok(Event::Command(command, reply)) => {
                 let (keep_going, text) = session.command(command);
                 match reply {
