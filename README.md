@@ -70,7 +70,7 @@ A thin line moves along the bottom of the card while Stockfish is thinking.
 | Hints on / off | show or hide the hints on the board |
 | Resync | read the board again |
 | Flip side | switch white and black |
-| Calibrate | find the board and learn the pieces (show the starting position first) |
+| Calibrate | find the board and learn the pieces (show the starting position first); if it cannot find the board, drag a box around it |
 | Lines: 1 / 2 / 3 | how many top lines Stockfish shows (more lines think a little less deep) |
 | Copy FEN | copy the position to the clipboard, to paste into lichess or chess.com analysis |
 | Arrows | draw an arrow instead of the corner brackets |
@@ -90,7 +90,12 @@ The gear opens the settings, with three tabs: **Engine** (strength from 600 to
 3000 Elo or Max, think time, threads, memory), **Colours** (themes, and a
 palette for the panel, buttons, accent, text and hints) and **Panel** (score
 badge, start folded, save every game, open the saved games, put the panel back
-in the top right, Quit, and which versions of Rusty-chess and Stockfish you have).
+in the top right, panel opacity, Quit, and which versions of Rusty-chess and
+Stockfish you have).
+
+Think time **No limit** keeps Stockfish thinking until the position changes, and
+the best move, the lines and the depth keep improving while you look. It works at
+Max strength; at other strengths it thinks for 2 seconds.
 
 Every game is saved while you play, as a PGN file in `~/Documents/Rusty-chess games`
 (or `~/Rusty-chess games` if you have no Documents folder), named after the date
@@ -117,7 +122,7 @@ end)
 | Red frame and `LOST SYNC` | something covers the board; clear it and it recovers by itself, or press Resync in the panel |
 | Hints on the wrong squares | run `chess-helper calibrate` again |
 | `square(s) are unreadable` after resizing the window | show the starting position (in RoChess, the lobby) and it learns the pieces again, or run `chess-helper calibrate` |
-| `could not find the chess board` | run `chess-helper calibrate --manual` and click the 4 corners |
+| `Could not find the board` | drag a box around the board when it asks, or run `chess-helper calibrate --manual` and click the 4 corners |
 | Tilted 3D board | use `chess-helper calibrate --manual`; it may read less reliably |
 | You do not want the panel | start it with `chess-helper run --no-panel` |
 | `Could not copy: install wl-clipboard` | run `sudo pacman -S wl-clipboard` |
