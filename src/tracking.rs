@@ -204,6 +204,10 @@ impl Tracker {
         &self.position
     }
 
+    pub fn set_stable_frames(&mut self, frames: u32) {
+        self.stable_frames = frames.max(1);
+    }
+
     pub fn side(&self) -> Side {
         self.side
     }
