@@ -127,11 +127,13 @@ pub fn copy(text: &str) -> bool {
 }
 
 pub fn open(target: &str) -> bool {
-    quiet("xdg-open")
-        .arg(target)
-        .process_group(0)
-        .spawn()
-        .is_ok()
+    match quiet("xdg-open").arg(target).process_group(0).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
