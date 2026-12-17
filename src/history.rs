@@ -39,6 +39,37 @@ pub fn san_line(position: &Chess, uci: &[String], max: usize) -> String {
     out.join(" ")
 }
 
+pub fn san_line_numbered(position: &Chess, uci: &[String], max: usize) -> String {
+    let mut pos = position.clone();
+    let mut out = Vec::new();
+    for (i, text) in uci.iter().take(max).enumerate() {
+        let number = pos.fullmoves().get();
+        match pos.turn() {
+            Color::White => out.push(format!("{number}.")),
+            Color::Black if i == 0 => out.push(format!("{number}...")),
+            Color::Black => {}
+        }
+        let Some(m) = uci_move(&pos, text) else {
+            out.push(text.clone());
+            break;
+        };
+        out.push(SanPlus::from_move_and_play_unchecked(&mut pos, m).to_string());
+    }
+    out.join(" ")
+}
+
+pub fn material(position: &Chess, user: Color) -> i32 {
+    let board = position.board();
+    let worth = |color: Color| {
+        let side = board.by_color(color);
+        (board.pawns() & side).count() as i32
+            + 3 * ((board.knights() & side).count() + (board.bishops() & side).count()) as i32
+            + 5 * (board.rooks() & side).count() as i32
+            + 9 * (board.queens() & side).count() as i32
+    };
+    worth(user) - worth(!user)
+}
+
 #[derive(Clone, Debug)]
 pub struct Ply {
     pub position: Chess,
@@ -59,6 +90,7 @@ impl Ply {
 #[derive(Default)]
 pub struct History {
     pub plies: Vec<Ply>,
+    pub games: u32,
 }
 
 fn same(a: &Chess, b: &Chess) -> bool {
@@ -70,6 +102,7 @@ fn same(a: &Chess, b: &Chess) -> bool {
 impl History {
     pub fn restart(&mut self, position: &Chess) {
         self.plies = vec![Ply::new(position.clone())];
+        self.games += 1;
     }
 
     pub fn moved(&mut self, before: &Chess, moves: &[Move]) {
@@ -93,6 +126,7 @@ impl History {
             return;
         }
         self.plies.push(Ply::new(position.clone()));
+        self.games += 1;
         self.trim();
     }
 
@@ -100,6 +134,9 @@ impl History {
         if self.plies.len() > HISTORY_LIMIT {
             let extra = self.plies.len() - HISTORY_LIMIT;
             self.plies.drain(..extra);
+            if self.plies[0].san.take().is_some() {
+                self.games += 1;
+            }
         }
     }
 
@@ -307,5 +344,39 @@ mod tests {
             for_color(Score::Cp(50), Color::Black, Color::White),
             Score::Cp(-50)
         );
+    }
+
+    #[test]
+    fn numbered_lines_material_and_long_games() {
+        let start = Chess::default();
+        let uci: Vec<String> = ["e2e4", "e7e5", "g1f3"]
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
+        assert_eq!(san_line_numbered(&start, &uci, 8), "1. e4 e5 2. Nf3");
+        let mut after = start.clone();
+        after.play_unchecked(play(&start, "e2e4"));
+        let reply: Vec<String> = ["c7c5", "g1f3"].iter().map(|m| m.to_string()).collect();
+        assert_eq!(san_line_numbered(&after, &reply, 8), "1... c5 2. Nf3");
+        assert_eq!(material(&start, Color::White), 0);
+        let fen: shakmaty::fen::Fen = "4k3/8/8/8/8/8/PP6/R3K3 w - - 0 1".parse().unwrap();
+        let up: Chess = fen.into_position(shakmaty::CastlingMode::Standard).unwrap();
+        assert_eq!(material(&up, Color::White), 7);
+        assert_eq!(material(&up, Color::Black), -7);
+        let mut history = History::default();
+        history.restart(&start);
+        let games = history.games;
+        let mut position = start.clone();
+        let shuffle = ["g1f3", "g8f6", "f3g1", "f6g8"];
+        for i in 0..HISTORY_LIMIT + 10 {
+            let m = play(&position, shuffle[i % 4]);
+            history.moved(&position, &[m]);
+            position.play_unchecked(m);
+        }
+        assert_eq!(history.plies.len(), HISTORY_LIMIT);
+        assert!(history.games > games);
+        let game = history.game().expect("a long game can still be copied");
+        assert!(game.start.is_some());
+        assert!(!game.moves.is_empty());
     }
 }
