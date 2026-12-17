@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use shakmaty::Color;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -267,20 +268,38 @@ impl Default for OverlayConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WidgetConfig {
+    pub show: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[i32; 2]>,
+}
+
+impl Default for WidgetConfig {
+    fn default() -> Self {
+        Self {
+            show: true,
+            at: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PanelConfig {
     pub show: bool,
     pub start_folded: bool,
-    pub position: [i32; 2],
-    pub right: bool,
-    pub bottom: bool,
     pub background: [u8; 3],
     pub buttons: [u8; 3],
     pub highlight: [u8; 3],
     pub text: [u8; 3],
     pub save_games: bool,
-    pub opacity: u32,
+    pub locked: bool,
+    pub card_opacity: u32,
+    pub scale: u32,
+    pub one_panel: bool,
+    pub widgets: BTreeMap<String, WidgetConfig>,
 }
 
 impl Default for PanelConfig {
@@ -288,15 +307,16 @@ impl Default for PanelConfig {
         Self {
             show: true,
             start_folded: true,
-            position: [10, 10],
-            right: true,
-            bottom: false,
             background: [20, 20, 20],
             buttons: [44, 44, 44],
             highlight: [230, 230, 230],
             text: [240, 240, 240],
             save_games: true,
-            opacity: 100,
+            locked: false,
+            card_opacity: 80,
+            scale: 100,
+            one_panel: false,
+            widgets: BTreeMap::new(),
         }
     }
 }
@@ -328,5 +348,31 @@ mod tests {
         };
         assert_eq!(fixed.effective_threads(), 6);
         assert_eq!(fixed.effective_hash_mb(), 300);
+    }
+
+    #[test]
+    fn old_panel_settings_still_load_and_widgets_are_saved() {
+        let old = "show = true\nstart_folded = false\nposition = [10, 10]\nright = true\nbottom = false\nopacity = 90\n";
+        let panel: PanelConfig = toml::from_str(old).unwrap();
+        assert!(!panel.start_folded);
+        assert_eq!(panel.card_opacity, 80);
+        assert!(panel.widgets.is_empty());
+        let mut panel = PanelConfig::default();
+        panel.widgets.insert(
+            "music".to_string(),
+            WidgetConfig {
+                show: false,
+                at: Some([100, 900]),
+            },
+        );
+        panel
+            .widgets
+            .insert("terminal".to_string(), WidgetConfig::default());
+        let text = toml::to_string(&panel).unwrap();
+        assert!(text.contains("[widgets.music]"), "{text}");
+        let back: PanelConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.widgets, panel.widgets);
+        let partial: PanelConfig = toml::from_str("[widgets.lines]\nat = [5, 6]\n").unwrap();
+        assert!(partial.widgets["lines"].show);
     }
 }
