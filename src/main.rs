@@ -7,11 +7,15 @@ mod engine;
 mod games;
 mod history;
 mod ipc;
+mod media;
 mod openings;
 mod overlay;
 mod panel;
+mod perf;
 mod terminal;
 mod tracking;
+mod ui;
+mod widgets;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
