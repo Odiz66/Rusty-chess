@@ -1,11 +1,13 @@
 use crate::calibration::{Homography, square_cell};
+use crate::capture::Rect as ScreenRect;
 use crate::config::{Config, LabelPosition, OverlayConfig, Side, board_rect_of};
-use crate::panel::{Panel, PanelAction, PanelSettings, PanelStatus, Press, Setting};
+use crate::panel::{Panel, PanelAction, PanelSettings, PanelStatus, Press, Setting, Widget};
+use crate::widgets;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use anyhow::{Context, Result, anyhow};
 use shakmaty::Square;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
-use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::output::{OutputHandler, OutputInfo, OutputState};
 use smithay_client_toolkit::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay_client_toolkit::reexports::calloop::{EventLoop, LoopHandle};
 use smithay_client_toolkit::reexports::calloop::channel::{Channel, Event as ChannelEvent};
@@ -30,6 +32,7 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, registry_handlers};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
 use std::process::Command;
@@ -359,7 +362,7 @@ impl Renderer {
     pub fn new(config: &Config) -> Result<Renderer> {
         let font = load_font("sans-serif:bold");
         if font.is_none() {
-            eprintln!(
+            crate::warning!(
                 "warning: no font found (install fontconfig or a TTF font); the eval label will not be shown"
             );
         }
@@ -591,6 +594,44 @@ struct SurfaceRect {
     h: u32,
 }
 
+struct WidgetHost {
+    widget: Widget,
+    layer: LayerSurface,
+    size: (u32, u32),
+    at: [i32; 2],
+    configured: bool,
+    drawn: Option<u64>,
+}
+
+struct Hud {
+    panel: Panel,
+    hosts: Vec<WidgetHost>,
+    scale: i32,
+    output: Option<wl_output::WlOutput>,
+    screen: (i32, i32),
+    board: ScreenRect,
+    on_action: Box<dyn Fn(PanelAction)>,
+}
+
+struct Drag {
+    widget: Widget,
+    grab: (f64, f64),
+    start: [i32; 2],
+    total: (f64, f64),
+    moved: bool,
+    live: bool,
+    pending: bool,
+}
+
+impl Drag {
+    fn target(&self) -> [i32; 2] {
+        [
+            self.start[0] + self.total.0.round() as i32,
+            self.start[1] + self.total.1.round() as i32,
+        ]
+    }
+}
+
 struct OverlayApp {
     registry_state: RegistryState,
     output_state: OutputState,
@@ -615,14 +656,30 @@ struct OverlayApp {
     cursor: Option<WpCursorShapeDeviceV1>,
     cursor_shape: Option<Shape>,
     pointer_serial: u32,
-    panel: Option<PanelHost>,
-    drag: Option<PanelDrag>,
+    pointer_widget: Option<Widget>,
+    hud: Option<Hud>,
+    drag: Option<Drag>,
     relative: RelativePointerState,
     relative_pointer: Option<ZwpRelativePointerV1>,
     loop_handle: Option<LoopHandle<'static, OverlayApp>>,
     last_move: Instant,
     flush_scheduled: bool,
     animation_scheduled: bool,
+}
+
+fn refresh_hz(info: &OutputInfo) -> Option<u32> {
+    info.modes
+        .iter()
+        .find(|m| m.current && m.refresh_rate > 0)
+        .map(|m| (m.refresh_rate as f64 / 1000.0).round() as u32)
+}
+
+fn pixmap_hash(pixmap: &Pixmap, scale: i32) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    pixmap.data().hash(&mut hasher);
+    pixmap.width().hash(&mut hasher);
+    scale.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl OverlayApp {
@@ -672,6 +729,7 @@ impl OverlayApp {
             ),
             None => (None, (0, 0), None),
         };
+        let hz = chosen.and_then(|(_, info)| refresh_hz(info));
         if let Some((_, info)) = chosen {
             self.scale = info.scale_factor.max(1);
         }
@@ -708,6 +766,22 @@ impl OverlayApp {
             .set_input_region(Some(self.input_region.wl_region()));
         layer.commit();
         self.layer = Some(layer);
+        if let Some(hud) = &mut self.hud {
+            if hud.output != output {
+                hud.hosts.clear();
+                hud.output = output;
+            }
+            hud.scale = self.scale;
+            hud.screen = size.unwrap_or((1920, 1080));
+            hud.board = ScreenRect {
+                x: board.x - origin.0,
+                y: board.y - origin.1,
+                w: board.w,
+                h: board.h,
+            };
+            hud.panel.set_display_hz(hz);
+        }
+        self.sync_hud();
     }
 
     fn draw(&mut self) {
@@ -730,131 +804,122 @@ impl OverlayApp {
         present(&mut self.pool, layer, &pixmap, scale);
     }
 
-    fn panel_layer_is(&self, surface: &wl_surface::WlSurface) -> bool {
-        self.panel
-            .as_ref()
-            .and_then(|host| host.layer.as_ref())
-            .is_some_and(|layer| layer.wl_surface() == surface)
+    fn widget_of(&self, surface: &wl_surface::WlSurface) -> Option<Widget> {
+        self.hud
+            .as_ref()?
+            .hosts
+            .iter()
+            .find(|h| h.layer.wl_surface() == surface)
+            .map(|h| h.widget)
     }
 
-    fn place_panel(&mut self) {
-        let Some(host) = &mut self.panel else { return };
-        host.layer = None;
-        host.configured = false;
-        let surface = self.compositor.create_surface(&self.qh);
-        let layer = self.layer_shell.create_layer_surface(
-            &self.qh,
-            surface,
-            Layer::Overlay,
-            Some("chess-helper-panel"),
-            None,
-        );
-        let (anchor, margins) = panel_anchor(&host.panel.settings);
-        layer.set_anchor(anchor);
-        layer.set_margin(margins[0], margins[1], margins[2], margins[3]);
-        let (w, h) = host.panel.size();
-        layer.set_size(w, h);
-        layer.set_exclusive_zone(0);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.commit();
-        host.size = (w, h);
-        host.layer = Some(layer);
-    }
-
-    fn resize_panel(&mut self) -> bool {
-        let Some(host) = &mut self.panel else {
-            return false;
-        };
-        let Some(layer) = &host.layer else {
-            return false;
-        };
-        let size = host.panel.size();
-        if size == host.size {
-            return false;
+    fn sync_hud(&mut self) {
+        let dragging = self.drag.as_ref().filter(|d| d.moved).map(|d| d.widget);
+        let Some(hud) = &mut self.hud else { return };
+        let layout = hud.panel.layout(hud.screen, hud.board);
+        hud.hosts
+            .retain(|host| layout.iter().any(|(w, _)| *w == host.widget));
+        for (widget, at) in layout {
+            let size = hud.panel.size(widget);
+            if let Some(host) = hud.hosts.iter_mut().find(|h| h.widget == widget) {
+                let mut changed = false;
+                if host.size != size {
+                    host.layer.set_size(size.0, size.1);
+                    host.size = size;
+                    host.drawn = None;
+                    changed = true;
+                }
+                if host.at != at && dragging != Some(widget) {
+                    host.layer.set_margin(at[1], 0, 0, at[0]);
+                    host.at = at;
+                    changed = true;
+                }
+                if changed {
+                    host.layer.commit();
+                }
+                continue;
+            }
+            let surface = self.compositor.create_surface(&self.qh);
+            let layer = self.layer_shell.create_layer_surface(
+                &self.qh,
+                surface,
+                Layer::Overlay,
+                Some("chess-helper-panel"),
+                hud.output.as_ref(),
+            );
+            layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+            layer.set_margin(at[1], 0, 0, at[0]);
+            layer.set_size(size.0, size.1);
+            layer.set_exclusive_zone(-1);
+            layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+            layer.commit();
+            hud.hosts.push(WidgetHost {
+                widget,
+                layer,
+                size,
+                at,
+                configured: false,
+                drawn: None,
+            });
         }
-        host.size = size;
-        layer.set_size(size.0, size.1);
-        layer.commit();
-        true
     }
 
-    fn draw_panel(&mut self) {
-        let Some(host) = &mut self.panel else { return };
-        let Some(layer) = &host.layer else { return };
-        if !host.configured {
+    fn draw_widget(&mut self, widget: Widget) {
+        let Some(hud) = &mut self.hud else { return };
+        let scale = hud.scale.max(1);
+        let Some(host) = hud.hosts.iter_mut().find(|h| h.widget == widget) else {
+            return;
+        };
+        if !host.configured || hud.panel.size(widget) != host.size {
             return;
         }
-        let scale = host.scale.max(1);
-        let Some(pixmap) = host.panel.render(scale as f32) else {
+        let Some(pixmap) = hud.panel.render(widget, scale as f32) else {
             return;
         };
-        present(&mut self.pool, layer, &pixmap, scale);
+        let hash = pixmap_hash(&pixmap, scale);
+        if host.drawn == Some(hash) {
+            return;
+        }
+        host.drawn = Some(hash);
+        present(&mut self.pool, &host.layer, &pixmap, scale);
     }
 
-    fn apply_place(&mut self) {
-        let Some(host) = &self.panel else { return };
-        let Some(layer) = &host.layer else { return };
-        let (anchor, margins) = panel_anchor(&host.panel.settings);
-        layer.set_anchor(anchor);
-        layer.set_margin(margins[0], margins[1], margins[2], margins[3]);
-        layer.commit();
-    }
-
-    fn screen_size(&self) -> (f64, f64) {
-        self.output_state
-            .outputs()
-            .find_map(|o| self.output_state.info(&o).and_then(|i| i.logical_size))
-            .map_or((1920.0, 1080.0), |(w, h)| (w as f64, h as f64))
-    }
-
-    fn panel_top_left(&self, screen: (f64, f64)) -> (f64, f64) {
-        let Some(host) = &self.panel else {
-            return (0.0, 0.0);
-        };
-        let s = &host.panel.settings;
-        let (w, h) = (host.size.0 as f64, host.size.1 as f64);
-        let [px, py] = s.position;
-        let left = if s.right {
-            screen.0 - px as f64 - w
-        } else {
-            px as f64
-        };
-        let top = if s.bottom {
-            screen.1 - py as f64 - h
-        } else {
-            py as f64
-        };
-        (left, top)
-    }
-
-    fn move_panel(&mut self, left: f64, top: f64, screen: (f64, f64)) {
-        let Some(host) = &mut self.panel else { return };
-        let (w, h) = (host.size.0 as f64, host.size.1 as f64);
-        let left = left.clamp(0.0, (screen.0 - w).max(0.0));
-        let top = top.clamp(0.0, (screen.1 - h).max(0.0));
-        let right = left + w / 2.0 > screen.0 / 2.0;
-        let bottom = top + h / 2.0 > screen.1 / 2.0;
-        let position = [
-            if right { screen.0 - left - w } else { left }.round() as i32,
-            if bottom { screen.1 - top - h } else { top }.round() as i32,
-        ];
-        host.panel.apply(Setting::Place {
-            position,
-            right,
-            bottom,
+    fn draw_hud(&mut self) {
+        let shown: Vec<Widget> = self.hud.as_ref().map_or(Vec::new(), |hud| {
+            hud.hosts.iter().map(|h| h.widget).collect()
         });
-        self.apply_place();
+        for widget in shown {
+            self.draw_widget(widget);
+        }
     }
 
-    fn flush_drag(&mut self, screen: (f64, f64)) {
+    fn move_widget(&mut self, widget: Widget, at: [i32; 2]) {
+        let Some(hud) = &mut self.hud else { return };
+        let screen = hud.screen;
+        let Some(host) = hud.hosts.iter_mut().find(|h| h.widget == widget) else {
+            return;
+        };
+        let at = [
+            at[0].clamp(0, (screen.0 - host.size.0 as i32).max(0)),
+            at[1].clamp(0, (screen.1 - host.size.1 as i32).max(0)),
+        ];
+        if at == host.at {
+            return;
+        }
+        host.at = at;
+        host.layer.set_margin(at[1], 0, 0, at[0]);
+        host.layer.commit();
+    }
+
+    fn flush_drag(&mut self) {
         let Some(drag) = &mut self.drag else { return };
-        if !drag.pending {
+        if !drag.pending || !drag.live {
             return;
         }
         drag.pending = false;
-        let (left, top) = (drag.left + drag.total.0, drag.top + drag.total.1);
+        let (widget, at) = (drag.widget, drag.target());
         self.last_move = Instant::now();
-        self.move_panel(left, top, screen);
+        self.move_widget(widget, at);
     }
 
     fn schedule_flush(&mut self, delay: Duration) {
@@ -868,8 +933,7 @@ impl OverlayApp {
         if handle
             .insert_source(timer, |_, _, app: &mut OverlayApp| {
                 app.flush_scheduled = false;
-                let screen = app.screen_size();
-                app.flush_drag(screen);
+                app.flush_drag();
                 TimeoutAction::Drop
             })
             .is_ok()
@@ -879,12 +943,7 @@ impl OverlayApp {
     }
 
     fn schedule_animation(&mut self) {
-        if self.animation_scheduled
-            || !self
-                .panel
-                .as_ref()
-                .is_some_and(|host| host.panel.animating())
-        {
+        if self.animation_scheduled || !self.hud.as_ref().is_some_and(|h| h.panel.animating()) {
             return;
         }
         let Some(handle) = &self.loop_handle else {
@@ -893,14 +952,28 @@ impl OverlayApp {
         let timer = Timer::from_duration(ANIMATION_FRAME);
         if handle
             .insert_source(timer, |_, _, app: &mut OverlayApp| {
-                let more = app.panel.as_mut().is_some_and(|host| host.panel.animate());
-                app.draw_panel();
-                if more {
-                    TimeoutAction::ToDuration(ANIMATION_FRAME)
-                } else {
+                let Some(hud) = &mut app.hud else {
                     app.animation_scheduled = false;
-                    TimeoutAction::Drop
+                    return TimeoutAction::Drop;
+                };
+                let eval = hud.panel.eval_moving();
+                let thinking = hud.panel.shows_thinking();
+                let more = hud.panel.animate();
+                let fast = hud.panel.eval_moving();
+                for widget in [Widget::Position, Widget::Engine, Widget::Panel] {
+                    if widgets::animated(widget, eval, thinking) {
+                        app.draw_widget(widget);
+                    }
                 }
+                if !more {
+                    app.animation_scheduled = false;
+                    return TimeoutAction::Drop;
+                }
+                TimeoutAction::ToDuration(if fast {
+                    ANIMATION_FRAME
+                } else {
+                    THINKING_FRAME
+                })
             })
             .is_ok()
         {
@@ -910,10 +983,10 @@ impl OverlayApp {
 
     fn set_cursor(&mut self, force: bool) {
         let Some(device) = &self.cursor else { return };
-        let over = self
-            .panel
-            .as_ref()
-            .is_some_and(|host| host.panel.over_target());
+        let over = match (self.pointer_widget, &self.hud) {
+            (Some(widget), Some(hud)) => hud.panel.over_target(widget),
+            _ => false,
+        };
         let shape = if self.drag.as_ref().is_some_and(|d| d.moved) {
             Shape::Grabbing
         } else if over {
@@ -937,12 +1010,33 @@ impl OverlayApp {
                 self.renderer.set_badge(badge);
                 self.draw();
             }
-            PanelAction::Setting(Setting::Place { .. }) => self.apply_place(),
             _ => {}
         }
-        if let Some(host) = &self.panel {
-            (host.on_action)(action);
+        if let Some(hud) = &mut self.hud {
+            if let PanelAction::Setting(setting) = action {
+                hud.panel.apply(setting);
+            }
+            (hud.on_action)(action);
         }
+    }
+
+    fn status(&mut self, status: PanelStatus) {
+        let Some(hud) = &mut self.hud else { return };
+        let old = hud.panel.status.clone();
+        if !hud.panel.set_status(status) {
+            return;
+        }
+        let changed: Vec<Widget> = hud
+            .hosts
+            .iter()
+            .map(|h| h.widget)
+            .filter(|w| widgets::changed(*w, &old, &hud.panel.status))
+            .collect();
+        self.sync_hud();
+        for widget in changed {
+            self.draw_widget(widget);
+        }
+        self.schedule_animation();
     }
 }
 
@@ -954,46 +1048,7 @@ const MOVE_EVERY: Duration = Duration::from_millis(8);
 
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
-struct PanelDrag {
-    grab: (f64, f64),
-    left: f64,
-    top: f64,
-    total: (f64, f64),
-    moved: bool,
-    live: bool,
-    pending: bool,
-}
-
-fn panel_anchor(settings: &PanelSettings) -> (Anchor, [i32; 4]) {
-    let [x, y] = settings.position;
-    let horizontal = if settings.right {
-        Anchor::RIGHT
-    } else {
-        Anchor::LEFT
-    };
-    let vertical = if settings.bottom {
-        Anchor::BOTTOM
-    } else {
-        Anchor::TOP
-    };
-    let margins = [
-        if settings.bottom { 0 } else { y },
-        if settings.right { x } else { 0 },
-        if settings.bottom { y } else { 0 },
-        if settings.right { 0 } else { x },
-    ];
-    (horizontal | vertical, margins)
-}
-
-struct PanelHost {
-    panel: Panel,
-    layer: Option<LayerSurface>,
-    size: (u32, u32),
-    scale: i32,
-    configured: bool,
-    configured_size: (u32, u32),
-    on_action: Box<dyn Fn(PanelAction)>,
-}
+const THINKING_FRAME: Duration = Duration::from_millis(50);
 
 fn present(pool: &mut SlotPool, layer: &LayerSurface, pixmap: &Pixmap, scale: i32) {
     let w = pixmap.width();
@@ -1003,7 +1058,7 @@ fn present(pool: &mut SlotPool, layer: &LayerSurface, pixmap: &Pixmap, scale: i3
         match pool.create_buffer(w as i32, h as i32, stride, wl_shm::Format::Argb8888) {
             Ok(b) => b,
             Err(e) => {
-                eprintln!("warning: could not allocate an overlay buffer: {e}");
+                crate::warning!("warning: could not allocate an overlay buffer: {e}");
                 return;
             }
         };
@@ -1020,7 +1075,7 @@ fn present(pool: &mut SlotPool, layer: &LayerSurface, pixmap: &Pixmap, scale: i3
     surface.set_buffer_scale(scale);
     surface.damage_buffer(0, 0, w as i32, h as i32);
     if let Err(e) = buffer.attach_to(surface) {
-        eprintln!("warning: could not attach the overlay buffer: {e}");
+        crate::warning!("warning: could not attach the overlay buffer: {e}");
         return;
     }
     layer.commit();
@@ -1034,12 +1089,12 @@ impl CompositorHandler for OverlayApp {
         surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        if self.panel_layer_is(surface) {
-            if let Some(host) = &mut self.panel
-                && host.scale != new_factor
+        if self.widget_of(surface).is_some() {
+            if let Some(hud) = &mut self.hud
+                && hud.scale != new_factor
             {
-                host.scale = new_factor;
-                self.draw_panel();
+                hud.scale = new_factor;
+                self.draw_hud();
             }
             return;
         }
@@ -1086,16 +1141,45 @@ impl OutputHandler for OverlayApp {
 
     fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
 
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        let hz = self
+            .output_state
+            .info(&output)
+            .and_then(|info| refresh_hz(&info));
+        let Some(hud) = &mut self.hud else { return };
+        if hud.output.as_ref() != Some(&output) || !hud.panel.set_display_hz(hz) {
+            return;
+        }
+        for widget in [Widget::Performance, Widget::Settings, Widget::Panel] {
+            self.draw_widget(widget);
+        }
+    }
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        if let Some(hud) = &mut self.hud
+            && hud.output.as_ref() == Some(&output)
+        {
+            hud.hosts.clear();
+            hud.output = None;
+        }
+    }
 }
 
 impl LayerShellHandler for OverlayApp {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        if self.panel_layer_is(layer.wl_surface()) {
-            if let Some(host) = &mut self.panel {
-                host.layer = None;
+        if let Some(widget) = self.widget_of(layer.wl_surface()) {
+            if let Some(hud) = &mut self.hud {
+                hud.hosts.retain(|h| h.widget != widget);
             }
             return;
         }
@@ -1112,16 +1196,14 @@ impl LayerShellHandler for OverlayApp {
         configure: LayerSurfaceConfigure,
         _: u32,
     ) {
-        if self.panel_layer_is(layer.wl_surface()) {
-            let redraw = self.panel.as_mut().is_some_and(|host| {
-                let changed = !host.configured || host.configured_size != configure.new_size;
+        if let Some(widget) = self.widget_of(layer.wl_surface()) {
+            if let Some(hud) = &mut self.hud
+                && let Some(host) = hud.hosts.iter_mut().find(|h| h.widget == widget)
+            {
                 host.configured = true;
-                host.configured_size = configure.new_size;
-                changed
-            });
-            if redraw {
-                self.draw_panel();
+                host.drawn = None;
             }
+            self.draw_widget(widget);
             return;
         }
         if !self.is_current(layer) {
@@ -1155,7 +1237,7 @@ impl SeatHandler for OverlayApp {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        if capability != Capability::Pointer || self.pointer.is_some() || self.panel.is_none() {
+        if capability != Capability::Pointer || self.pointer.is_some() || self.hud.is_none() {
             return;
         }
         if let Ok(pointer) = self.seat_state.get_pointer(qh, &seat) {
@@ -1199,87 +1281,105 @@ impl PointerHandler for OverlayApp {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
-        let mut redraw = false;
+        let mut redraw: Vec<Widget> = Vec::new();
         let mut entered = false;
+        let mut clicked = false;
         let mut actions = Vec::new();
-        let screen = self.screen_size();
         for event in events {
-            if !self.panel_layer_is(&event.surface) {
+            let Some(widget) = self.widget_of(&event.surface) else {
                 continue;
-            }
+            };
             let (x, y) = event.position;
             match event.kind {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_serial = serial;
+                    self.pointer_widget = Some(widget);
                     entered = true;
-                    if let Some(host) = &mut self.panel {
-                        redraw |= host.panel.hover_at(x, y);
+                    if let Some(hud) = &mut self.hud
+                        && hud.panel.hover_at(widget, x, y)
+                    {
+                        redraw.push(widget);
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    if self.pointer_widget == Some(widget) {
+                        self.pointer_widget = None;
+                    }
                     if self.drag.is_none()
-                        && let Some(host) = &mut self.panel
+                        && let Some(hud) = &mut self.hud
+                        && hud.panel.leave(widget)
                     {
-                        redraw |= host.panel.leave();
+                        redraw.push(widget);
                     }
                 }
                 PointerEventKind::Motion { .. } => {
+                    self.pointer_widget = Some(widget);
                     if let Some(drag) = &mut self.drag {
-                        if !drag.live {
+                        if !drag.live && drag.widget == widget {
                             drag.total = (x - drag.grab.0, y - drag.grab.1);
                             drag.moved |= drag.total.0.hypot(drag.total.1) >= DRAG_START;
                         }
-                    } else if let Some(host) = &mut self.panel {
-                        redraw |= host.panel.slide(x);
-                        redraw |= host.panel.hover_at(x, y);
+                    } else if let Some(hud) = &mut self.hud {
+                        let slid = hud.panel.slide(widget, x);
+                        if hud.panel.hover_at(widget, x, y) || slid {
+                            redraw.push(widget);
+                        }
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
-                    let top_left = self.panel_top_left(screen);
-                    let Some(host) = &mut self.panel else {
+                    let live = self.relative_pointer.is_some();
+                    let Some(hud) = &mut self.hud else {
                         continue;
                     };
-                    match host.panel.press(x, y) {
+                    let start = hud
+                        .hosts
+                        .iter()
+                        .find(|h| h.widget == widget)
+                        .map_or([0, 0], |h| h.at);
+                    match hud.panel.press(widget, x, y) {
                         Press::Handle => {
-                            self.drag = Some(PanelDrag {
+                            self.drag = Some(Drag {
+                                widget,
                                 grab: (x, y),
-                                left: top_left.0,
-                                top: top_left.1,
+                                start,
                                 total: (0.0, 0.0),
                                 moved: false,
-                                live: self.relative_pointer.is_some(),
+                                live,
                                 pending: false,
                             });
                         }
-                        Press::Slider => redraw = true,
-                        Press::Button => {}
+                        Press::Slider => redraw.push(widget),
+                        Press::Button | Press::Nothing => {}
                     }
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
-                    self.flush_drag(screen);
+                    self.flush_drag();
                     let drag = self.drag.take();
-                    if let Some(d) = &drag
-                        && d.moved
-                        && !d.live
-                    {
-                        self.move_panel(d.left + d.total.0, d.top + d.total.1, screen);
-                    }
-                    let Some(host) = &mut self.panel else {
+                    let Some(hud) = &mut self.hud else {
                         continue;
                     };
-                    if drag.is_some_and(|d| d.moved) {
-                        host.panel.cancel_press();
-                        let s = &host.panel.settings;
-                        actions.push(PanelAction::Setting(Setting::Place {
-                            position: s.position,
-                            right: s.right,
-                            bottom: s.bottom,
-                        }));
-                    } else if let Some(action) = host.panel.release(x, y) {
-                        actions.push(action);
+                    match drag {
+                        Some(d) if d.moved => {
+                            hud.panel.cancel_press(d.widget);
+                            let at = if d.live {
+                                hud.hosts
+                                    .iter()
+                                    .find(|h| h.widget == d.widget)
+                                    .map_or(d.target(), |h| h.at)
+                            } else {
+                                d.target()
+                            };
+                            let at = hud.panel.settle(d.widget, at, hud.screen, hud.board);
+                            actions.push(PanelAction::Setting(Setting::Place(d.widget, Some(at))));
+                        }
+                        _ => {
+                            if let Some(action) = hud.panel.release(widget, x, y) {
+                                actions.push(action);
+                            }
+                        }
                     }
-                    host.panel.hover_at(x, y);
-                    redraw = true;
+                    hud.panel.hover_at(widget, x, y);
+                    clicked = true;
                 }
                 _ => {}
             }
@@ -1288,8 +1388,14 @@ impl PointerHandler for OverlayApp {
         for action in actions {
             self.panel_action(action);
         }
-        if !self.resize_panel() && redraw {
-            self.draw_panel();
+        if clicked {
+            self.sync_hud();
+            self.draw_hud();
+        } else {
+            redraw.dedup();
+            for widget in redraw {
+                self.draw_widget(widget);
+            }
         }
         self.schedule_animation();
     }
@@ -1304,7 +1410,6 @@ impl RelativePointerHandler for OverlayApp {
         _: &wl_pointer::WlPointer,
         event: RelativeMotionEvent,
     ) {
-        let screen = self.screen_size();
         let Some(drag) = &mut self.drag else { return };
         if !drag.live {
             return;
@@ -1319,7 +1424,7 @@ impl RelativePointerHandler for OverlayApp {
         drag.pending = true;
         let since = self.last_move.elapsed();
         if since >= MOVE_EVERY {
-            self.flush_drag(screen);
+            self.flush_drag();
         } else {
             self.schedule_flush(MOVE_EVERY - since);
         }
@@ -1365,16 +1470,16 @@ pub fn run(
     let shm = Shm::bind(&globals, &qh).context("wl_shm is not available")?;
     let pool = SlotPool::new(256 * 256 * 4, &shm).context("creating the overlay buffer pool")?;
     let input_region = Region::new(&compositor).context("creating the input region")?;
-    let panel = on_panel.map(|on_action| PanelHost {
+    let hud = on_panel.map(|on_action| Hud {
         panel: Panel::new(
             PanelSettings::from_config(config),
             PanelStatus::starting(config.side),
         ),
-        layer: None,
-        size: (0, 0),
+        hosts: Vec::new(),
         scale: 1,
-        configured: false,
-        configured_size: (0, 0),
+        output: None,
+        screen: (1920, 1080),
+        board: config.board_rect(),
         on_action,
     });
     let mut app = OverlayApp {
@@ -1406,7 +1511,8 @@ pub fn run(
         cursor: None,
         cursor_shape: None,
         pointer_serial: 0,
-        panel,
+        pointer_widget: None,
+        hud,
         drag: None,
         relative: RelativePointerState::bind(&globals, &qh),
         relative_pointer: None,
@@ -1422,10 +1528,6 @@ pub fn run(
         .roundtrip(&mut app)
         .context("talking to the compositor")?;
     app.place(&config.corners);
-    if let Some(host) = &mut app.panel {
-        host.scale = app.scale;
-    }
-    app.place_panel();
 
     let mut event_loop: EventLoop<'static, OverlayApp> =
         EventLoop::try_new().context("creating the overlay event loop")?;
@@ -1445,17 +1547,10 @@ pub fn run(
             ChannelEvent::Msg(OverlayMsg::Board(corners)) => {
                 match app.renderer.set_corners(corners) {
                     Ok(()) => app.place(&corners),
-                    Err(e) => eprintln!("warning: {e:#}"),
+                    Err(e) => crate::warning!("warning: {e:#}"),
                 }
             }
-            ChannelEvent::Msg(OverlayMsg::Status(status)) => {
-                if let Some(host) = &mut app.panel
-                    && host.panel.set_status(*status)
-                {
-                    app.draw_panel();
-                    app.schedule_animation();
-                }
-            }
+            ChannelEvent::Msg(OverlayMsg::Status(status)) => app.status(*status),
             ChannelEvent::Msg(OverlayMsg::Quit) | ChannelEvent::Closed => app.exit = true,
         })
         .map_err(|e| anyhow!("watching overlay updates: {e}"))?;
