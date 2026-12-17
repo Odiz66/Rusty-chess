@@ -13,7 +13,7 @@ const RED: [u8; 3] = [235, 80, 80];
 const WHITE: [u8; 3] = [255, 255, 255];
 const INK: [u8; 3] = [17, 17, 20];
 
-const THINK_TIMES: [u64; 4] = [250, 500, 1000, 2000];
+const THINK_TIMES: [u64; 5] = [250, 500, 1000, 2000, 0];
 
 const THREAD_CHOICES: [u32; 4] = [0, 8, 4, 2];
 
@@ -35,7 +35,11 @@ const STRIP: f32 = 44.0;
 
 const FOLDED: (u32, u32) = (172, 48);
 
-const SETTINGS_HEIGHT: u32 = 560;
+const SETTINGS_HEIGHT: u32 = 572;
+
+const MIN_OPACITY: u32 = 50;
+
+const OPACITIES: [u32; 4] = [100, 90, 80, 70];
 
 const LINE_ROW: f32 = 40.0;
 
@@ -346,6 +350,7 @@ pub enum Setting {
     Lines(u32),
     Arrows(bool),
     SaveGames(bool),
+    Opacity(u32),
     Place {
         position: [i32; 2],
         right: bool,
@@ -422,6 +427,7 @@ pub struct PanelSettings {
     pub lines: u32,
     pub arrows: bool,
     pub save_games: bool,
+    pub opacity: u32,
     pub position: [i32; 2],
     pub right: bool,
     pub bottom: bool,
@@ -457,6 +463,7 @@ impl PanelSettings {
             lines: config.engine.lines.clamp(1, MAX_LINES),
             arrows: config.overlay.arrows,
             save_games: panel.save_games,
+            opacity: panel.opacity.clamp(MIN_OPACITY, 100),
             position: panel.position,
             right: panel.right,
             bottom: panel.bottom,
@@ -547,6 +554,9 @@ fn page_height(lines: u32) -> u32 {
 }
 
 pub fn seconds_label(ms: u64) -> String {
+    if ms == 0 {
+        return "No limit".to_string();
+    }
     let s = ms as f64 / 1000.0;
     if (s * 10.0).fract() == 0.0 {
         format!("{s:.1} s")
@@ -1424,6 +1434,7 @@ impl Panel {
             Setting::Lines(v) => s.lines = v.clamp(1, MAX_LINES),
             Setting::Arrows(v) => s.arrows = v,
             Setting::SaveGames(v) => s.save_games = v,
+            Setting::Opacity(v) => s.opacity = v.clamp(MIN_OPACITY, 100),
             Setting::Place {
                 position,
                 right,
@@ -1481,7 +1492,15 @@ impl Panel {
         }
         ui.frame(full, radius, line, 1.5);
         self.targets = ui.targets;
-        Some(ui.pixmap)
+        let mut pixmap = ui.pixmap;
+        let opacity = self.settings.opacity.clamp(MIN_OPACITY, 100);
+        if opacity < 100 {
+            let k = opacity as f32 / 100.0;
+            for value in pixmap.data_mut() {
+                *value = (*value as f32 * k).round() as u8;
+            }
+        }
+        Some(pixmap)
     }
 
     fn health_color(&self, c: &Shades) -> [u8; 3] {
@@ -2256,6 +2275,18 @@ impl Panel {
             448.0 + dy,
             note,
         );
+        ui.text(
+            "No limit keeps thinking until the position changes;",
+            x,
+            474.0 + dy,
+            note,
+        );
+        ui.text(
+            "below Max strength it thinks for 2 seconds.",
+            x,
+            492.0 + dy,
+            note,
+        );
     }
 
     fn draw_colours_tab(&self, ui: &mut Ui, dy: f32) {
@@ -2389,12 +2420,23 @@ impl Panel {
             c.text,
         );
         ui.text(
-            "Drag any empty spot of the panel to move it.",
+            "Panel opacity",
             x,
-            372.0 + dy,
-            Style::new(12.5, false, c.dim),
+            374.0 + dy,
+            Style::new(14.5, true, c.text),
         );
-        let quit = Area::new(x, 396.0 + dy, cw, 40.0);
+        let opacities: Vec<(String, Target, bool)> = OPACITIES
+            .iter()
+            .map(|&o| {
+                (
+                    format!("{o}%"),
+                    Target::Act(PanelAction::Setting(Setting::Opacity(o))),
+                    s.opacity == o,
+                )
+            })
+            .collect();
+        ui.segmented(x, 384.0 + dy, cw, &opacities);
+        let quit = Area::new(x, 432.0 + dy, cw, 40.0);
         ui.wide_button(
             quit,
             "Quit chess-helper",
@@ -2409,13 +2451,13 @@ impl Panel {
                 self.status.engine_name
             ),
             w / 2.0,
-            480.0 + dy,
+            494.0 + dy,
             Style::new(12.0, true, c.text).align(Align::Center),
         );
         ui.text(
             "Saved in ~/.config/chess-helper/config.toml",
             w / 2.0,
-            498.0 + dy,
+            512.0 + dy,
             Style::new(11.5, false, c.dim).align(Align::Center),
         );
     }
@@ -2440,6 +2482,7 @@ mod tests {
             lines: 1,
             arrows: false,
             save_games: true,
+            opacity: 100,
             position: HOME_POSITION,
             right: true,
             bottom: false,
@@ -2549,6 +2592,23 @@ mod tests {
         let save = Target::Act(PanelAction::Setting(Setting::SaveGames(false)));
         click(&mut panel, save);
         assert!(!panel.settings.save_games);
+        let faint = Target::Act(PanelAction::Setting(Setting::Opacity(80)));
+        assert_eq!(
+            click(&mut panel, faint),
+            Some(PanelAction::Setting(Setting::Opacity(80)))
+        );
+        assert_eq!(panel.settings.opacity, 80);
+        let pixmap = panel.render(1.0).expect("pixmap");
+        let (w, _) = panel.size();
+        let middle = pixmap.pixel(w / 2, 300).expect("pixel");
+        assert!(middle.alpha() < 230 && middle.alpha() > 180);
+        let endless = Target::Act(PanelAction::Setting(Setting::ThinkMs(0)));
+        panel.tab = Tab::Engine;
+        assert_eq!(
+            click(&mut panel, endless),
+            Some(PanelAction::Setting(Setting::ThinkMs(0)))
+        );
+        assert_eq!(seconds_label(0), "No limit");
     }
 
     #[test]
