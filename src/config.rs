@@ -280,6 +280,7 @@ pub struct PanelConfig {
     pub highlight: [u8; 3],
     pub text: [u8; 3],
     pub save_games: bool,
+    pub opacity: u32,
 }
 
 impl Default for PanelConfig {
@@ -295,6 +296,7 @@ impl Default for PanelConfig {
             highlight: [230, 230, 230],
             text: [240, 240, 240],
             save_games: true,
+            opacity: 100,
         }
     }
 }
