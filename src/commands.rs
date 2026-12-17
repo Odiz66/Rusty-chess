@@ -483,6 +483,7 @@ enum Event {
     Command(Command, Option<mpsc::Sender<String>>),
     Setting(Setting),
     Action(Action),
+    Picked(Result<[[f64; 2]; 4], String>),
 }
 
 const CALIBRATE_DELAY: Duration = Duration::from_millis(400);
@@ -504,6 +505,8 @@ const SEARCH_SLOWER_AFTER: Duration = Duration::from_secs(30);
 const GRAPH_POINTS: usize = 160;
 
 const LOG_LINES: usize = 40;
+
+const ENDLESS_FALLBACK_MS: u64 = 2000;
 
 const MOVE_PAIRS: usize = 40;
 
@@ -800,10 +803,29 @@ impl Session {
             }
         };
         let Some(corners) = corners else {
-            self.set_notice("Could not find the board on screen");
+            self.set_notice("Could not find the board: drag a box around it");
             self.publish();
+            let events = self.events.clone();
+            thread::spawn(move || {
+                let picked = calibration::pick_box().map_err(|e| e.to_string());
+                events.send(Event::Picked(picked)).ok();
+            });
             return;
         };
+        self.calibrate_with(corners);
+    }
+
+    fn picked(&mut self, picked: Result<[[f64; 2]; 4], String>) {
+        match picked {
+            Ok(corners) => self.calibrate_with(corners),
+            Err(e) => {
+                self.set_notice(&format!("No board selected: {e}"));
+                self.publish();
+            }
+        }
+    }
+
+    fn calibrate_with(&mut self, corners: [[f64; 2]; 4]) {
         if let Err(e) = self.move_board(corners) {
             say!("Calibrating failed: {e:#}");
             self.set_notice("Could not use the board that was found");
@@ -865,6 +887,7 @@ impl Session {
             Setting::Lines(lines) => self.config.engine.lines = lines,
             Setting::Arrows(arrows) => self.config.overlay.arrows = arrows,
             Setting::SaveGames(save) => panel.save_games = save,
+            Setting::Opacity(opacity) => panel.opacity = opacity,
             Setting::Place {
                 position,
                 right,
@@ -1234,6 +1257,11 @@ impl Session {
             return;
         }
         let engine = &self.config.engine;
+        let think_ms = if engine.think_ms == 0 && engine.elo != 0 {
+            ENDLESS_FALLBACK_MS
+        } else {
+            engine.think_ms
+        };
         let my_turn = self.tracker.is_my_turn();
         let requests = vec![Request {
             id: self.analysis_id,
@@ -1243,7 +1271,7 @@ impl Session {
                 Purpose::Eval
             },
             position: self.tracker.uci_position(),
-            think_ms: engine.think_ms,
+            think_ms,
             lines: engine.lines.clamp(1, 3),
         }];
         self.engine.plan(requests);
@@ -1261,7 +1289,13 @@ impl Session {
         };
         self.history.analysed(&position, best);
         self.last_score = Some(for_color(best.score, position.turn(), user));
+        let first = |a: Option<&Analysis>| {
+            a.and_then(|a| a.line.as_ref())
+                .and_then(|l| l.moves.first().cloned())
+        };
+        let new_move = first(Some(&analysis)) != first(self.latest.as_ref());
         if analysis.purpose == Purpose::Hint
+            && (analysis.done || new_move)
             && let Some(line) = &analysis.line
         {
             say!(
@@ -1384,6 +1418,7 @@ fn run_session(mut session: Session, rx: mpsc::Receiver<Event>) -> Result<()> {
             Ok(Event::Engine(EngineEvent::Failed(message))) => return Err(anyhow!(message)),
             Ok(Event::Setting(setting)) => session.setting(setting),
             Ok(Event::Action(action)) => session.action(action),
+            Ok(Event::Picked(picked)) => session.picked(picked),
             Ok(Event::Command(command, reply)) => {
                 let (keep_going, text) = session.command(command);
                 match reply {
